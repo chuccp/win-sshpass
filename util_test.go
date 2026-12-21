@@ -1,14 +1,9 @@
 package sshpass
 
 import (
-	"bytes"
 	"fmt"
-	"io"
-	"log/slog"
 	"strings"
-	"sync/atomic"
 	"testing"
-	"time"
 )
 
 type testExitStatusError struct {
@@ -42,75 +37,6 @@ func TestExitCodeFromErrorNotMatched(t *testing.T) {
 	}
 	if code != 0 {
 		t.Fatalf("code = %d, want 0", code)
-	}
-}
-
-func TestIsAllDigits(t *testing.T) {
-	tests := []struct {
-		input string
-		want  bool
-	}{
-		{"123", true},
-		{"0", true},
-		{"", false},
-		{"12a", false},
-		{" 123", false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.input, func(t *testing.T) {
-			if got := isAllDigits(tt.input); got != tt.want {
-				t.Errorf("isAllDigits(%q) = %v, want %v", tt.input, got, tt.want)
-			}
-		})
-	}
-}
-
-func TestIsValidPort(t *testing.T) {
-	tests := []struct {
-		input string
-		want  bool
-	}{
-		{"22", true},
-		{"1", true},
-		{"65535", true},
-		{"8080", true},
-		{"0", false},
-		{"65536", false},
-		{"-1", false},
-		{"abc", false},
-		{"", false},
-		{"22a", false},
-		{"12.34", false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.input, func(t *testing.T) {
-			if got := isValidPort(tt.input); got != tt.want {
-				t.Errorf("isValidPort(%q) = %v, want %v", tt.input, got, tt.want)
-			}
-		})
-	}
-}
-
-func TestIsWindowsLocalPath(t *testing.T) {
-	tests := []struct {
-		input string
-		want  bool
-	}{
-		{"C:/Users/file.txt", true},
-		{"D:\\data\\file.txt", true},
-		{"c:/path", true},
-		{"/tmp/file", false},
-		{"C:", false},         // too short
-		{"1:/invalid", false}, // digit drive letter
-		{"", false},
-		{"ab", false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.input, func(t *testing.T) {
-			if got := isWindowsLocalPath(tt.input); got != tt.want {
-				t.Errorf("isWindowsLocalPath(%q) = %v, want %v", tt.input, got, tt.want)
-			}
-		})
 	}
 }
 
@@ -251,73 +177,6 @@ func TestBackgroundCommandEscapesQuotes(t *testing.T) {
 	got := BackgroundCommand("echo 'hi' > /tmp/out")
 	if !strings.Contains(got, `'echo '\''hi'\'' > /tmp/out'`) {
 		t.Errorf("embedded single quote not escaped:\n%s", got)
-	}
-}
-
-func TestSetupOperationTimeoutFires(t *testing.T) {
-	var triggered atomic.Bool
-	closeFn := func() { triggered.Store(true) }
-
-	var buf bytes.Buffer
-	logger := slog.New(slog.NewTextHandler(&buf, nil))
-	reset, stop := setupOperationTimeout(logger, closeFn, 1)
-	_ = reset
-	defer stop()
-
-	// Wait for the timer to fire (1 second + margin).
-	time.Sleep(1500 * time.Millisecond)
-
-	if !triggered.Load() {
-		t.Fatal("expected timeout to trigger closeFn")
-	}
-	if !strings.Contains(buf.String(), "operation timed out") {
-		t.Errorf("expected timeout notice in log output, got %q", buf.String())
-	}
-}
-
-func TestSetupOperationTimeoutNoTimeout(t *testing.T) {
-	// timeout <= 0: no timer, stop is a no-op, reset is nil.
-	var triggered atomic.Bool
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	reset, stop := setupOperationTimeout(logger, func() { triggered.Store(true) }, 0)
-	defer stop()
-	if reset != nil {
-		t.Errorf("reset should be nil when timeout <= 0, got non-nil")
-	}
-	// Wait briefly; should not fire.
-	time.Sleep(200 * time.Millisecond)
-	if triggered.Load() {
-		t.Fatal("closeFn should not fire when timeout <= 0")
-	}
-}
-
-func TestSetupOperationTimeoutReset(t *testing.T) {
-	var triggered atomic.Bool
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	reset, stop := setupOperationTimeout(logger, func() { triggered.Store(true) }, 1)
-	defer stop()
-
-	// Reset multiple times within the window to keep it alive.
-	for i := 0; i < 3; i++ {
-		reset()
-		time.Sleep(600 * time.Millisecond)
-	}
-	if triggered.Load() {
-		t.Fatal("closeFn should not fire while being reset")
-	}
-}
-
-func TestOnInterruptStopReleasesGoroutine(t *testing.T) {
-	var called atomic.Bool
-	stop := onInterrupt(func() { called.Store(true) })
-
-	// Stopping should unregister the handler without calling cleanup.
-	stop()
-
-	// Give the goroutine time to exit.
-	time.Sleep(100 * time.Millisecond)
-	if called.Load() {
-		t.Fatal("cleanup should not be called on stop")
 	}
 }
 

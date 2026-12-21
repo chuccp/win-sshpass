@@ -1,0 +1,170 @@
+package copycmd
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/chuccp/win-sshpass/internal/arguments"
+)
+
+// FileTransfer is the subset of SFTP operations required by scp/rsync syntax.
+type FileTransfer interface {
+	Upload(localPath, remotePath string) error
+	Download(remotePath, localPath string) error
+	Close() error
+}
+
+// OpenTransfer opens one transfer context for an operation.
+type OpenTransfer func() (FileTransfer, error)
+
+// RunSCP executes the scp-compatible transfer syntax.
+func RunSCP(open OpenTransfer, args []string) error {
+	conn, err := open()
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	// parse scp arguments to determine source and target
+	var remotePath string
+	var remoteIdx int
+	var remoteCount int
+	var nonFlagArgs []string
+
+	// collect non-flag arguments
+	for _, arg := range args {
+		if !strings.HasPrefix(arg, "-") {
+			nonFlagArgs = append(nonFlagArgs, arg)
+		}
+	}
+
+	// parse source and target
+	var localFiles []string
+	for i, arg := range nonFlagArgs {
+		if _, _, parsedPath, ok := arguments.ParseRemotePathArg(arg); ok {
+			// remote path [user@]host:path (supports IPv6 and an optional user)
+			remotePath = parsedPath
+			remoteIdx = i
+			remoteCount++
+		} else if arg != "scp" {
+			// local file
+			localFiles = append(localFiles, arg)
+		}
+	}
+
+	if remoteCount > 1 {
+		return fmt.Errorf("scp does not support multiple remote paths")
+	}
+
+	if len(localFiles) == 0 || remotePath == "" {
+		return fmt.Errorf("failed to parse scp arguments: %v", args)
+	}
+
+	// determine upload or download: remote path in last argument means upload
+	isUpload := (remoteIdx == len(nonFlagArgs)-1)
+
+	// clean remote path (handle Git Bash // prefix and path conversion)
+	remotePath, err = cleanRemotePath(remotePath)
+	if err != nil {
+		return err
+	}
+
+	if isUpload {
+		for _, lf := range localFiles {
+			if err := conn.Upload(lf, remotePath); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	for _, lf := range localFiles {
+		if err := conn.Download(remotePath, lf); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RunRsync executes the rsync-compatible transfer syntax.
+func RunRsync(open OpenTransfer, args []string) error {
+	// simple implementation: parse source and target
+	var remoteArg string
+	var remoteCount int
+	var localArgs []string
+	var isUpload bool
+
+	for _, arg := range args {
+		if _, _, _, ok := arguments.ParseRemotePathArg(arg); ok {
+			remoteArg = arg
+			remoteCount++
+		} else if !strings.HasPrefix(arg, "-") {
+			localArgs = append(localArgs, arg)
+		}
+	}
+
+	if remoteCount > 1 {
+		return fmt.Errorf("rsync does not support multiple remote paths")
+	}
+
+	if remoteArg == "" || len(localArgs) == 0 {
+		return fmt.Errorf("failed to parse rsync arguments")
+	}
+
+	// determine direction: if remote is first non-flag arg, it's download
+	for _, arg := range args {
+		if strings.HasPrefix(arg, "-") {
+			continue
+		}
+		if _, _, _, ok := arguments.ParseRemotePathArg(arg); ok {
+			isUpload = false
+		} else {
+			isUpload = true
+		}
+		break
+	}
+
+	conn, err := open()
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	if isUpload {
+		// local to remote (upload)
+		_, _, remotePath, _ := arguments.ParseRemotePathArg(remoteArg)
+		rPath, err := cleanRemotePath(remotePath)
+		if err != nil {
+			return err
+		}
+		for _, lf := range localArgs {
+			if err := conn.Upload(lf, rPath); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	// remote to local (download)
+	_, _, remotePath, _ := arguments.ParseRemotePathArg(remoteArg)
+	rPath, err := cleanRemotePath(remotePath)
+	if err != nil {
+		return err
+	}
+	for _, lf := range localArgs {
+		if err := conn.Download(rPath, lf); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func cleanRemotePath(p string) (string, error) {
+	if strings.HasPrefix(p, "//") {
+		return p[1:], nil
+	}
+	if len(p) >= 3 && p[1] == ':' && (p[2] == '/' || p[2] == '\\') &&
+		((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) {
+		return "", fmt.Errorf("remote path %q looks like a Windows local path (Git Bash path conversion); use '//' prefix to avoid conversion, e.g. //tmp/file instead of /tmp/file", p)
+	}
+	return p, nil
+}

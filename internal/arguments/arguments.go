@@ -1,0 +1,337 @@
+package arguments
+
+import (
+	"fmt"
+	"strings"
+	"unicode"
+
+	cfgpkg "github.com/chuccp/win-sshpass/internal/config"
+)
+
+// parseRemotePathArg parses a scp/rsync remote path. Unlike
+// ParseUserHostPath, the username is optional, matching the CLI's
+// "[user@host:]path" syntax. Windows drive paths are treated as local paths.
+func ParseRemotePathArg(arg string) (user, host, remotePath string, ok bool) {
+	if arg == "" || isWindowsLocalPath(arg) {
+		return "", "", "", false
+	}
+
+	remainder := arg
+	if at := strings.IndexByte(arg, '@'); at >= 0 {
+		if at == 0 {
+			return "", "", "", false
+		}
+		user = arg[:at]
+		remainder = arg[at+1:]
+	}
+
+	if strings.HasPrefix(remainder, "[") {
+		closeBracket := strings.IndexByte(remainder, ']')
+		if closeBracket <= 1 || closeBracket+1 >= len(remainder) || remainder[closeBracket+1] != ':' {
+			return "", "", "", false
+		}
+		return user, remainder[:closeBracket+1], remainder[closeBracket+2:], true
+	}
+
+	colon := strings.IndexByte(remainder, ':')
+	if colon <= 0 {
+		return "", "", "", false
+	}
+	return user, remainder[:colon], remainder[colon+1:], true
+}
+
+// CommandType represents the command type.
+type CommandType int
+
+const (
+	CommandSSH   CommandType = iota // ssh session
+	CommandSCP                      // scp file transfer
+	CommandRsync                    // rsync file transfer
+)
+
+// ParseSSHArgs parses ssh-style arguments (user@host or -p port user@host).
+// It returns a Config populated from the arguments and any trailing command
+// string.
+func ParseSSHArgs(args []string) (*cfgpkg.Config, string) {
+	config := cfgpkg.NewConfig()
+	config.Port = "" // clear default; only set if -p is explicitly used
+	var command string
+
+	i := 0
+	for i < len(args) {
+		arg := args[i]
+		if arg == "ssh" {
+			// skip the ssh command itself
+			i++
+			continue
+		}
+		if config.Host != "" {
+			// Once the destination host is known, all remaining arguments are
+			// the remote command, matching OpenSSH. --bg is a project-specific
+			// extension that may appear before the command.
+			if arg == "--bg" || arg == "-bg" {
+				config.Background = true
+				i++
+				continue
+			}
+			command = JoinArgs(args[i:])
+			break
+		}
+		if arg == "-p" && i+1 < len(args) {
+			config.Port = args[i+1]
+			i += 2
+			continue
+		}
+		if arg == "-i" && i+1 < len(args) {
+			config.KeyPath = args[i+1]
+			i += 2
+			continue
+		}
+		if arg == "-o" && i+1 < len(args) {
+			// skip ssh options like StrictHostKeyChecking=no
+			i += 2
+			continue
+		}
+		if arg == "-v" {
+			// skip verbose flag (not supported natively)
+			i++
+			continue
+		}
+		if arg == "--bg" || arg == "-bg" {
+			// run the command detached from the session (see BackgroundCommand)
+			config.Background = true
+			i++
+			continue
+		}
+		if strings.Contains(arg, "@") {
+			// user@host format (supports IPv6)
+			parts := strings.SplitN(arg, "@", 2)
+			if len(parts) == 2 {
+				config.User = parts[0]
+				config.Host = parts[1]
+			}
+			i++
+			continue
+		}
+		// Bare host name, e.g. "ssh esxi": the first token before any user@host
+		// is taken as the host and resolved by the OS. Tokens containing
+		// whitespace are left alone — they are far more likely to be a command
+		// than a host name.
+		if config.Host == "" && !strings.HasPrefix(arg, "-") && !strings.ContainsAny(arg, " \t") {
+			config.Host = arg
+			i++
+			continue
+		}
+		// Unknown option-like tokens before the destination are ignored for
+		// compatibility with OpenSSH options that this client handles natively.
+		i++
+	}
+
+	return config, command
+}
+
+// ParseSCPArgs parses scp command arguments. It returns a Config populated from
+// scp-specific flags and the remaining scp arguments (including any
+// user@host:path token).
+func ParseSCPArgs(args []string) (*cfgpkg.Config, []string) {
+	config := cfgpkg.NewConfig()
+	config.User = "" // clear default; only set if user@host:path is found
+	config.Port = "" // clear default; only set if -P is explicitly used
+	var scpArgs []string
+
+	i := 0
+	for i < len(args) {
+		arg := args[i]
+		if arg == "scp" {
+			i++
+			continue
+		}
+		if arg == "-P" && i+1 < len(args) {
+			// scp uses uppercase -P for port
+			config.Port = args[i+1]
+			i += 2
+			continue
+		}
+		if arg == "-i" && i+1 < len(args) {
+			config.KeyPath = args[i+1]
+			i += 2
+			continue
+		}
+		if arg == "-o" && i+1 < len(args) {
+			i += 2
+			continue
+		}
+		if arg == "-r" || arg == "-q" || arg == "-C" || arg == "-v" {
+			// flags handled natively by SFTP implementation: recursive, quiet, compression, verbose
+			i++
+			continue
+		}
+		if user, host, _, ok := ParseRemotePathArg(arg); ok {
+			if user != "" {
+				config.User = user
+			}
+			config.Host = host
+		}
+		scpArgs = append(scpArgs, arg)
+		i++
+	}
+
+	return config, scpArgs
+}
+
+// ParseRsyncArgs parses rsync command arguments. It returns a Config populated
+// from rsync-specific flags and the remaining rsync arguments (including any
+// user@host:path token).
+func ParseRsyncArgs(args []string) (*cfgpkg.Config, []string) {
+	config := cfgpkg.NewConfig()
+	config.User = "" // clear default; only set if user@host:path is found
+	config.Port = "" // clear default; only set if --port= is explicitly used
+	var rsyncArgs []string
+
+	i := 0
+	for i < len(args) {
+		arg := args[i]
+		if arg == "rsync" {
+			i++
+			continue
+		}
+		if arg == "-e" && i+1 < len(args) {
+			// skip -e ssh option
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(arg, "--rsh=") {
+			// skip --rsh=ssh option
+			i++
+			continue
+		}
+		if strings.HasPrefix(arg, "--port=") {
+			// --port=N format (rsync uses -p for --perms, not port)
+			portPart := arg[len("--port="):]
+			if isAllDigits(portPart) {
+				config.Port = portPart
+			}
+			i++
+			continue
+		}
+		if user, host, _, ok := ParseRemotePathArg(arg); ok {
+			if user != "" {
+				config.User = user
+			}
+			config.Host = host
+		}
+		rsyncArgs = append(rsyncArgs, arg)
+		i++
+	}
+
+	return config, rsyncArgs
+}
+
+// JoinArgs joins command arguments with the spaces used by the existing CLI
+// syntax.
+func JoinArgs(args []string) string {
+	return strings.Join(args, " ")
+}
+
+func isWindowsLocalPath(p string) bool {
+	if len(p) < 3 {
+		return false
+	}
+	return p[1] == ':' && (p[2] == '/' || p[2] == '\\') &&
+		((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z'))
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if !unicode.IsDigit(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// ShellQuote wraps s in single quotes for POSIX shells.
+func ShellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// SplitPaths splits comma- or space-separated paths.
+func SplitPaths(s, name string) ([]string, error) {
+	if strings.TrimSpace(s) == "" {
+		return nil, fmt.Errorf("no %s paths provided", name)
+	}
+	var paths []string
+	if strings.Contains(s, ",") {
+		for _, p := range strings.Split(s, ",") {
+			if p = strings.TrimSpace(p); p != "" {
+				paths = append(paths, p)
+			}
+		}
+	} else if strings.Contains(s, " ") {
+		for _, p := range strings.Fields(s) {
+			if strings.ContainsAny(p, `/\`) {
+				return nil, fmt.Errorf("path %q contains a path separator. Please use commas to separate multiple %s paths (e.g., -%s \"./a/file.txt,./b/file.txt\")", p, name, name)
+			}
+		}
+		paths = strings.Fields(s)
+	} else {
+		paths = []string{s}
+	}
+	if len(paths) == 0 {
+		return nil, fmt.Errorf("no %s paths provided", name)
+	}
+	return paths, nil
+}
+
+// CleanRemotePath normalizes a remote path for SFTP use.
+func CleanRemotePath(p string) (string, error) {
+	if strings.HasPrefix(p, "//") {
+		return p[1:], nil
+	}
+	if isWindowsLocalPath(p) {
+		return "", fmt.Errorf("remote path %q looks like a Windows local path (Git Bash path conversion); use '//' prefix to avoid conversion, e.g. //tmp/file instead of /tmp/file", p)
+	}
+	return p, nil
+}
+
+// ParseUserHostPath parses user@host:path while preserving IPv6 brackets.
+func ParseUserHostPath(arg string) (user, host, remotePath string) {
+	at := strings.IndexByte(arg, '@')
+	if at <= 0 {
+		return "", "", ""
+	}
+	user = arg[:at]
+	remainder := arg[at+1:]
+	if strings.HasPrefix(remainder, "[") {
+		closeBracket := strings.IndexByte(remainder, ']')
+		if closeBracket > 0 {
+			host = remainder[:closeBracket+1]
+			if closeBracket+1 < len(remainder) && remainder[closeBracket+1] == ':' {
+				remotePath = remainder[closeBracket+2:]
+			}
+		}
+		return
+	}
+	if colon := strings.IndexByte(remainder, ':'); colon > 0 {
+		return user, remainder[:colon], remainder[colon+1:]
+	}
+	return user, remainder, ""
+}
+
+// DetectCommandType detects the command type from the leading argument.
+func DetectCommandType(args []string) CommandType {
+	if len(args) == 0 {
+		return CommandSSH
+	}
+	switch args[0] {
+	case "scp":
+		return CommandSCP
+	case "rsync":
+		return CommandRsync
+	default:
+		return CommandSSH
+	}
+}

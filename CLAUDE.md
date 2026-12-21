@@ -20,31 +20,42 @@ GOOS=darwin  GOARCH=arm64               go build -o win-sshpass ./cmd/sshpass
 ## Architecture
 
 The project is a reusable Go SDK (`package sshpass`) plus a CLI entry point.
+The root package is the stable public facade. Implementations live in Go
+`internal` packages, so callers must not import them directly.
 
-- `cmd/sshpass/main.go` - CLI entry point: flag parsing, config merging, command dispatch.
-- `cmd/sshpass/keygen_cmd.go`, `cmd/sshpass/update_cmd.go` - local subcommands (`keygen`, `update`); unlike ssh/scp/rsync they never open a connection.
-- `cmd/sshpass/json_output.go` - `-json` result plumbing (`jsonSuccess`/`jsonFail`/`jsonSetHost`).
-- `cmd/sshpass/ui.go` - CLI progress bar adapter (shared, all platforms).
-- `cmd/sshpass/ui_windows.go` - rz/sz file dialog via zenity (Windows).
-- `cmd/sshpass/ui_darwin.go` - rz/sz file dialog via zenity/osascript (macOS, Finder native).
-- `cmd/sshpass/ui_other.go` - rz/sz no-op file selector, falls back to stdin prompt (Linux).
-- `client.go` - `Client` object: `NewClient`, `Exec`, `Shell`, `SFTP`, `Close`, `TimedOut`.
-- `options.go` - Functional options (`WithStdin`, `WithStdout`, `WithStderr`, `WithProgress`, `WithFileSelector`, `WithSignalHandler`, `WithResume`) and the `ProgressFunc`/`FileSelector` abstractions. The SDK ships **no UI implementations**; CLI-side adapters (progressbar, zenity) live in `cmd/sshpass/ui*.go`.
-- `config.go` - `Config` struct, `NewConfig`, `LoadConfig`, `LoadConfigOrPasswordFile`, merge/validate/normalize methods.
-- `ssh.go` - `Dial` (exported, alias `SSHClient`), retry/timeout/known_hosts, `runShell`/`executeCommand` (use injected I/O).
-- `ssh_resize_unix.go` - terminal resize via SIGWINCH (Linux/macOS).
-- `ssh_resize_windows.go` - terminal resize via polling (Windows).
-- `sftp.go` - `SFTPClient` with `Upload`/`Download`, timeout-aware readers/writers, progress reporting, breakpoint resume.
-- `scp.go` - `RunSCP`/`RunRsync` over a `*Client`.
-- `args.go` - `ParseSSHArgs`/`ParseSCPArgs`/`ParseRsyncArgs`/`DetectCommandType`.
-- `shell_transfer.go` - rz/sz monitor using `FileSelector` and injected I/O.
-- `util.go` - path helpers, `ParseUserHostPath`, `CleanRemotePath` (returns error), `SplitPaths`, `ExitCodeFromError`, `setupOperationTimeout`, `ShellQuote`, `BackgroundCommand` (wraps a command for the `--bg` flag so it is started detached).
-- `proxy.go` - `proxyDial`: SOCKS5 (via golang.org/x/net/proxy), SOCKS4/SOCKS4A (inline), and HTTP/HTTPS CONNECT proxy tunneling. Used by `dialAndHandshake` when `Config.ProxyURL` is set.
-- `hash.go` - `HashFile`/`VerifyFile`: local file hash computation and verification (MD5, SHA-1, SHA-256, SHA-512).
-- `keygen.go` - `GenerateKeyPair`, `GenerateRSAKeyPair`, `SaveKeyPair`, `DeployPublicKey`, `DefaultKeyPath`: SSH key pair generation (Ed25519, RSA).
-- `update.go` - `SelfUpdate` plus its building blocks: `CompareVersions`, release lookup via the GitHub API, `SelectReleaseAsset`, `DownloadFile`, `ExtractBinary`.
-- `update_replace_unix.go` / `update_replace_windows.go` - in-place replacement of the running executable (platform-specific, see below).
-- `version.go` - exported `Version`.
+- Root facade files (`args.go`, `client.go`, `config.go`, `hash.go`, `keygen.go`,
+  `ssh.go`, `update.go`, `util.go`) re-export the public SDK and
+  preserve existing types and function signatures.
+- `internal/api` owns `Client`, options, operation timeouts, signals, and
+  cross-capability operations such as scp/rsync and forwarding methods.
+- `internal/config` owns configuration loading, defaults, merge, normalization,
+  and validation.
+- `internal/connect` owns dialing, authentication, known_hosts, proxies, and
+  ssh-agent support.
+- `internal/session` runs commands and interactive shells, including PTY sizing
+  and platform-specific terminal resize handling.
+- `internal/transfer` owns SFTP uploads/downloads, resume, progress, and timeout
+  activity. `internal/copycmd` adapts scp/rsync syntax to a transfer provider.
+- `internal/rzsz` coordinates the interactive-shell rz/sz fallback over narrow
+  terminal and file-transfer contracts.
+- `internal/forward` manages local and remote port-forwarding tunnels.
+- `internal/operation` defines caller-supplied progress and file-selection
+  ports shared by capabilities.
+- `internal/arguments`, `internal/checksum`, `internal/keygen`, and
+  `internal/selfupdate` contain the remaining local capabilities.
+- `cmd/sshpass/main.go` starts `cmd/sshpass/internal/cli`. The CLI package owns
+  flags, dispatch, JSON output, keygen/update subcommands, and configuration
+  assembly.
+- `cmd/sshpass/internal/ui` owns progress rendering and platform file dialogs.
+- `cmd/sshpass/internal/webapp` owns Web sessions, files, terminals, MCP, and
+  embedded templates/static assets.
+- `version.go` remains in the root package because release builds write it
+  there.
+
+CLI, Web, and UI packages use only the root public SDK. Internal capability
+packages do not import the root package, the CLI, or a complete `Client`;
+`internal/api` supplies their narrow operation inputs and coordinates shared
+connection state.
 
 The library avoids process-level side effects: no `os.Exit`, no global signal
 registration (unless `WithSignalHandler` is used), and all I/O streams are
@@ -122,7 +133,8 @@ directory looks privileged.
 - **Linux**: full support; rz/sz falls back to stdin path input (no GUI dialog).
 - Terminal resize uses SIGWINCH on Unix, polling on Windows.
 - SDK (`package sshpass`) is fully cross-platform; platform-specific code is
-  isolated behind build tags in `cmd/sshpass/` and `ssh_resize_*.go`.
+  isolated behind build tags in `cmd/sshpass/internal/ui`,
+  `internal/session`, `internal/connect`, and `internal/selfupdate`.
 
 ## Dependencies
 
