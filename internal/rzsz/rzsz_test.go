@@ -471,32 +471,21 @@ func TestSaveDialogReceivesCleanDefaultName(t *testing.T) {
 	}
 }
 
-func TestHandleSZPromptsForMissingRemotePath(t *testing.T) {
-	// Bare `sz` must ask for the remote path instead of handing the save
-	// dialog "." as a default name (which makes it report an invalid file
-	// name) and then downloading nothing.
-	client, remoteRoot := newTestSFTPClient(t)
-	remoteFile := filepath.Join(remoteRoot, "sz-source.txt")
-	if err := os.WriteFile(remoteFile, []byte("sz download content"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	stdinR, stdinW, err := os.Pipe()
+func TestSZBarePrintsUsageHint(t *testing.T) {
+	// Bare `sz` gets a usage hint, not an input prompt: the remote path must
+	// be passed as an argument.
+	client, _ := newTestSFTPClient(t)
+	stdin, err := os.Open(os.DevNull)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer stdinR.Close()
-	if _, err := stdinW.WriteString("sz-source.txt\n"); err != nil {
-		t.Fatal(err)
-	}
-	stdinW.Close()
+	defer stdin.Close()
 
-	localDestination := filepath.Join(t.TempDir(), "sz-destination.txt")
-	sel := &pathSelector{savePath: localDestination}
+	sel := &pathSelector{savePath: filepath.Join(t.TempDir(), "out.txt")}
 	var stdout, stderr bytes.Buffer
 	monitor := &Monitor{
 		transfer: transfer.New(client, nil, nil, false),
-		stdin:    stdinR,
+		stdin:    stdin,
 		selector: sel,
 		stdout:   &stdout,
 		stderr:   &stderr,
@@ -507,15 +496,14 @@ func TestHandleSZPromptsForMissingRemotePath(t *testing.T) {
 	writer := &outputWriter{monitor: monitor, out: &out}
 	writer.Write([]byte("sz\r\n-bash: sz: command not found\r\n"))
 
-	if sel.saveName != "sz-source.txt" {
-		t.Errorf("save dialog default name = %q, want sz-source.txt", sel.saveName)
+	if !strings.Contains(stderr.String(), "Remote file path required") {
+		t.Errorf("stderr = %q, want usage hint", stderr.String())
 	}
-	content, err := os.ReadFile(localDestination)
-	if err != nil {
-		t.Fatalf("sz download missing: %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	if sel.saveName != "" {
+		t.Errorf("save dialog opened with %q, want no dialog", sel.saveName)
 	}
-	if string(content) != "sz download content" {
-		t.Errorf("sz download content = %q", content)
+	if strings.Contains(stdout.String(), "Downloading") {
+		t.Errorf("stdout = %q, want no download", stdout.String())
 	}
 }
 

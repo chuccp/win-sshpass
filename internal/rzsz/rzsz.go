@@ -757,12 +757,8 @@ func (m *Monitor) handleSZ(remotePath, localPath string) {
 	defer m.enterRawModeIfRestored()
 
 	if remotePath == "" {
-		m.ensureRestored()
-		fmt.Fprint(m.stdout, "Remote file path to download: ")
-		remotePath = m.readLine()
-	}
-	if remotePath == "" {
-		fmt.Fprintln(m.stdout, "Download cancelled")
+		// A hint, not an input prompt: sz needs the remote path as an argument.
+		fmt.Fprintln(m.stderr, "Remote file path required: sz <remote> [local]")
 		return
 	}
 	if strings.HasPrefix(remotePath, "//") {
