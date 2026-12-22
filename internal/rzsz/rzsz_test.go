@@ -7,7 +7,9 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/chuccp/win-sshpass/internal/transfer"
 	"github.com/pkg/sftp"
@@ -313,6 +315,8 @@ func TestOutputWriterFallsBackToCapturedInput(t *testing.T) {
 
 func TestTerminalInputMirrorPreservesBytesAndTracksEdits(t *testing.T) {
 	monitor := &Monitor{}
+	// The leading ESC[11;17R is a cursor-position reply answering this query.
+	monitor.noteCursorQuery()
 	input := []byte("\x1b[11;17Rsz oldd\x7f/new.txt\x1b]0;title\x07\r")
 	mirror := &terminalInputMirror{r: bytes.NewReader(input), monitor: monitor}
 	got, err := io.ReadAll(mirror)
@@ -331,10 +335,14 @@ func TestTerminalInputMirrorPreservesBytesAndTracksEdits(t *testing.T) {
 type pathSelector struct {
 	openPath string
 	savePath string
+	saveName string // last default name passed to SaveFile
 }
 
-func (s pathSelector) OpenFile() (string, error)       { return s.openPath, nil }
-func (s pathSelector) SaveFile(string) (string, error) { return s.savePath, nil }
+func (s *pathSelector) OpenFile() (string, error) { return s.openPath, nil }
+func (s *pathSelector) SaveFile(name string) (string, error) {
+	s.saveName = name
+	return s.savePath, nil
+}
 
 func TestRzszMonitorHandlersWithSelector(t *testing.T) {
 	client, remoteRoot := newTestSFTPClient(t)
@@ -353,7 +361,7 @@ func TestRzszMonitorHandlersWithSelector(t *testing.T) {
 	monitor := &Monitor{
 		transfer: transfer.New(client, nil, nil, false),
 		stdin:    stdin,
-		selector: pathSelector{
+		selector: &pathSelector{
 			openPath: localSource,
 			savePath: localDestination,
 		},
@@ -405,4 +413,407 @@ func newTestSFTPClient(t *testing.T) (*sftp.Client, string) {
 		server.Close()
 	})
 	return client, root
+}
+
+func TestDownloadName(t *testing.T) {
+	tests := []struct {
+		remote string
+		want   string
+	}{
+		{"/tmp/testdata/hello.txt", "hello.txt"},
+		{"", "download"},
+		{".", "download"},
+		{"/tmp/x/..", "download"},
+		{"/", "download"},
+		{"/tmp/report.pdf\x1b[K", "report.pdf"},
+		{`C:\Users\cao\file.txt`, "file.txt"},
+		{"/tmp/a:b?c*.txt", "a_b_c_.txt"},
+		{"/tmp/trailing.", "trailing"},
+		{"/tmp/中文.txt", "中文.txt"},
+	}
+	for _, tt := range tests {
+		if got := downloadName(tt.remote); got != tt.want {
+			t.Errorf("downloadName(%q) = %q, want %q", tt.remote, got, tt.want)
+		}
+	}
+}
+
+func TestSaveDialogReceivesCleanDefaultName(t *testing.T) {
+	// Readline redraws can glue ANSI escape sequences onto the echoed command
+	// line; the save dialog rejects such names with "file name is not valid".
+	client, remoteRoot := newTestSFTPClient(t)
+	if err := os.WriteFile(filepath.Join(remoteRoot, "report.pdf"), []byte("pdf"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stdin, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdin.Close()
+
+	sel := &pathSelector{savePath: filepath.Join(t.TempDir(), "out.pdf")}
+	var stdout, stderr bytes.Buffer
+	monitor := &Monitor{
+		transfer: transfer.New(client, nil, nil, false),
+		stdin:    stdin,
+		selector: sel,
+		stdout:   &stdout,
+		stderr:   &stderr,
+		logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+
+	var out bytes.Buffer
+	writer := &outputWriter{monitor: monitor, out: &out}
+	writer.Write([]byte("[root@host ~]# sz report\x1b[K.pdf\r\n-bash: sz: command not found\r\n"))
+
+	if sel.saveName != "report.pdf" {
+		t.Errorf("save dialog default name = %q, want report.pdf (stderr=%q)", sel.saveName, stderr.String())
+	}
+}
+
+func TestHandleSZPromptsForMissingRemotePath(t *testing.T) {
+	// Bare `sz` must ask for the remote path instead of handing the save
+	// dialog "." as a default name (which makes it report an invalid file
+	// name) and then downloading nothing.
+	client, remoteRoot := newTestSFTPClient(t)
+	remoteFile := filepath.Join(remoteRoot, "sz-source.txt")
+	if err := os.WriteFile(remoteFile, []byte("sz download content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	stdinR, stdinW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdinR.Close()
+	if _, err := stdinW.WriteString("sz-source.txt\n"); err != nil {
+		t.Fatal(err)
+	}
+	stdinW.Close()
+
+	localDestination := filepath.Join(t.TempDir(), "sz-destination.txt")
+	sel := &pathSelector{savePath: localDestination}
+	var stdout, stderr bytes.Buffer
+	monitor := &Monitor{
+		transfer: transfer.New(client, nil, nil, false),
+		stdin:    stdinR,
+		selector: sel,
+		stdout:   &stdout,
+		stderr:   &stderr,
+		logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+
+	var out bytes.Buffer
+	writer := &outputWriter{monitor: monitor, out: &out}
+	writer.Write([]byte("sz\r\n-bash: sz: command not found\r\n"))
+
+	if sel.saveName != "sz-source.txt" {
+		t.Errorf("save dialog default name = %q, want sz-source.txt", sel.saveName)
+	}
+	content, err := os.ReadFile(localDestination)
+	if err != nil {
+		t.Fatalf("sz download missing: %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+	if string(content) != "sz download content" {
+		t.Errorf("sz download content = %q", content)
+	}
+}
+
+func TestSZTrailingSpaceStripped(t *testing.T) {
+	// `sz file.html ` (trailing space in the typed command) must not leak a
+	// trailing space into the save dialog's default name: Windows rejects
+	// such names with "file name is not valid".
+	client, remoteRoot := newTestSFTPClient(t)
+	if err := os.WriteFile(filepath.Join(remoteRoot, "gemini-code-123.html"), []byte("page"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stdin, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdin.Close()
+
+	sel := &pathSelector{savePath: filepath.Join(t.TempDir(), "out.html")}
+	var stdout, stderr bytes.Buffer
+	monitor := &Monitor{
+		transfer: transfer.New(client, nil, nil, false),
+		stdin:    stdin,
+		selector: sel,
+		stdout:   &stdout,
+		stderr:   &stderr,
+		logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+
+	var out bytes.Buffer
+	writer := &outputWriter{monitor: monitor, out: &out}
+	writer.Write([]byte("root@testhost:~# sz gemini-code-123.html \r\n-sh: sz: not found\r\n"))
+
+	if sel.saveName != "gemini-code-123.html" {
+		t.Errorf("save dialog default name = %q, want gemini-code-123.html", sel.saveName)
+	}
+	content, err := os.ReadFile(sel.savePath)
+	if err != nil {
+		t.Fatalf("sz download missing: %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+	if string(content) != "page" {
+		t.Errorf("sz download content = %q", content)
+	}
+}
+
+func TestSZWithoutDialogSavesToDefaultName(t *testing.T) {
+	// A selector with no dialog (Linux stdin fallback) returns an empty path:
+	// the handler must prompt and save under the derived name, not cancel.
+	client, remoteRoot := newTestSFTPClient(t)
+	if err := os.WriteFile(filepath.Join(remoteRoot, "report.txt"), []byte("report"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stdinR, stdinW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdinR.Close()
+	if _, err := stdinW.WriteString("\n"); err != nil { // empty answer -> default name
+		t.Fatal(err)
+	}
+	stdinW.Close()
+
+	work := t.TempDir()
+	t.Chdir(work)
+	var stdout, stderr bytes.Buffer
+	monitor := &Monitor{
+		transfer: transfer.New(client, nil, nil, false),
+		stdin:    stdinR,
+		selector: &pathSelector{}, // SaveFile returns ("", nil): no dialog
+		stdout:   &stdout,
+		stderr:   &stderr,
+		logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	monitor.handleSZ("report.txt", "")
+
+	if !strings.Contains(stdout.String(), "Local file path to save [report.txt]:") {
+		t.Errorf("stdout = %q, want save prompt", stdout.String())
+	}
+	content, err := os.ReadFile(filepath.Join(work, "report.txt"))
+	if err != nil {
+		t.Fatalf("sz download missing: %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+	if string(content) != "report" {
+		t.Errorf("sz download content = %q", content)
+	}
+}
+
+func TestInputMirrorDivertsPromptInput(t *testing.T) {
+	// While a handler prompt is active, keystrokes must reach the prompt and
+	// not the session's stdin pump (which would forward them to the remote
+	// shell and leave the prompt hanging on the wrong input).
+	ttyR, ttyW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ttyR.Close()
+	defer ttyW.Close()
+
+	monitor := &Monitor{stdin: ttyR}
+	wrapped := monitor.WrapInput(ttyR)
+
+	// The session pump: continuously consume the mirrored input.
+	pumpCh := make(chan []byte, 16)
+	go func() {
+		for {
+			b := make([]byte, 32)
+			n, err := wrapped.Read(b)
+			if n > 0 {
+				pumpCh <- append([]byte(nil), b[:n]...)
+			}
+			if err != nil {
+				close(pumpCh)
+				return
+			}
+		}
+	}()
+
+	monitor.setPromptWaiting(true)
+
+	// Escape sequences are terminal protocol (arrow keys, cursor replies):
+	// they must reach the pump even while a prompt waits. Typed text is
+	// diverted to the prompt.
+	if _, err := ttyW.WriteString("\x1b[Aanswer\n"); err != nil {
+		t.Fatal(err)
+	}
+	if got := monitor.readLine(); got != "answer" {
+		t.Errorf("prompt line = %q, want %q", got, "answer")
+	}
+
+	// Only the escape sequence may leak to the pump, not the typed answer.
+	time.Sleep(50 * time.Millisecond)
+	var leaked []byte
+collect:
+	for {
+		select {
+		case b := <-pumpCh:
+			leaked = append(leaked, b...)
+		default:
+			break collect
+		}
+	}
+	if string(leaked) != "\x1b[A" {
+		t.Errorf("pump received %q during prompt, want only the escape sequence", leaked)
+	}
+
+	if _, err := ttyW.WriteString("cmd\n"); err != nil {
+		t.Fatal(err)
+	}
+	var got []byte
+	for string(got) != "cmd\n" {
+		select {
+		case b, ok := <-pumpCh:
+			if !ok {
+				t.Fatalf("pump closed early, got %q", got)
+			}
+			got = append(got, b...)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("pump received %q, want %q", got, "cmd\n")
+		}
+	}
+}
+
+func TestInputMirrorTwoPromptsConsumeLinesSeparately(t *testing.T) {
+	// Consecutive prompts (sz asks for the remote path, then the save path)
+	// must each consume exactly their own line: a CRLF line ending must not
+	// leave its LF behind to answer the next prompt with an empty line.
+	ttyR, ttyW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ttyR.Close()
+	defer ttyW.Close()
+
+	monitor := &Monitor{stdin: ttyR}
+	wrapped := monitor.WrapInput(ttyR)
+	go io.Copy(io.Discard, wrapped)
+
+	monitor.setPromptWaiting(true)
+	if _, err := ttyW.WriteString("first\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	if got := monitor.readLine(); got != "first" {
+		t.Errorf("first prompt line = %q, want first", got)
+	}
+
+	monitor.setPromptWaiting(true)
+	if _, err := ttyW.WriteString("second\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	if got := monitor.readLine(); got != "second" {
+		t.Errorf("second prompt line = %q, want second", got)
+	}
+
+	// PTY ICRNL turns CRLF into LF LF; runs must collapse the same way.
+	monitor.setPromptWaiting(true)
+	if _, err := ttyW.WriteString("third\n\n"); err != nil {
+		t.Fatal(err)
+	}
+	if got := monitor.readLine(); got != "third" {
+		t.Errorf("third prompt line = %q, want third", got)
+	}
+
+	monitor.setPromptWaiting(true)
+	if _, err := ttyW.WriteString("fourth\n\n"); err != nil {
+		t.Fatal(err)
+	}
+	if got := monitor.readLine(); got != "fourth" {
+		t.Errorf("fourth prompt line = %q, want fourth", got)
+	}
+}
+
+func TestInputMirrorSwallowsStrayCPReply(t *testing.T) {
+	// A cursor-position reply with no query outstanding has no consumer: the
+	// remote shell would execute it as typed input ("[30: not found"). It
+	// must be swallowed.
+	monitor := &Monitor{}
+	stray := []byte("\x1b[30;13R")
+	mirror := &terminalInputMirror{r: bytes.NewReader(append(append([]byte{}, stray...), "cmd\n"...)), monitor: monitor}
+	got, err := io.ReadAll(mirror)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "cmd\n" {
+		t.Errorf("pump received %q, want %q (stray reply must be dropped)", got, "cmd\n")
+	}
+}
+
+func TestInputMirrorForwardsMatchedCPReply(t *testing.T) {
+	monitor := &Monitor{}
+	monitor.noteCursorQuery()
+	reply := []byte("\x1b[30;13R")
+	mirror := &terminalInputMirror{r: bytes.NewReader(reply), monitor: monitor}
+	got, err := io.ReadAll(mirror)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, reply) {
+		t.Errorf("pump received %q, want %q (matched reply must pass)", got, reply)
+	}
+}
+
+func TestSZMissingRemoteFileFailsFast(t *testing.T) {
+	// A typo'd remote path must be rejected before the save dialog opens or
+	// the save prompt asks where to put the file.
+	client, _ := newTestSFTPClient(t)
+	stdin, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdin.Close()
+
+	sel := &pathSelector{savePath: filepath.Join(t.TempDir(), "out.html")}
+	var stdout, stderr bytes.Buffer
+	monitor := &Monitor{
+		transfer: transfer.New(client, nil, nil, false),
+		stdin:    stdin,
+		selector: sel,
+		stdout:   &stdout,
+		stderr:   &stderr,
+		logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+
+	monitor.handleSZ("gemini-code-123.htm", "") // note: .htm, the file is .html
+
+	if sel.saveName != "" {
+		t.Errorf("save dialog opened with %q, want no dialog", sel.saveName)
+	}
+	if !strings.Contains(stderr.String(), "Remote file not found: gemini-code-123.htm") {
+		t.Errorf("stderr = %q, want remote-not-found message", stderr.String())
+	}
+	if strings.Contains(stdout.String(), "Local file path to save") {
+		t.Errorf("stdout = %q, want no save prompt", stdout.String())
+	}
+}
+
+func TestRZMissingLocalFileFailsFast(t *testing.T) {
+	client, _ := newTestSFTPClient(t)
+	stdin, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdin.Close()
+
+	var stdout, stderr bytes.Buffer
+	monitor := &Monitor{
+		transfer: transfer.New(client, nil, nil, false),
+		stdin:    stdin,
+		selector: &pathSelector{},
+		stdout:   &stdout,
+		stderr:   &stderr,
+		logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+
+	monitor.handleRZ(filepath.Join(t.TempDir(), "ghost.txt"))
+
+	if !strings.Contains(stderr.String(), "Local file not found:") {
+		t.Errorf("stderr = %q, want local-not-found message", stderr.String())
+	}
+	if strings.Contains(stdout.String(), "Uploading") {
+		t.Errorf("stdout = %q, want no upload attempt", stdout.String())
+	}
 }

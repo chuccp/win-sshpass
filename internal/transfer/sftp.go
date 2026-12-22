@@ -44,6 +44,13 @@ func (c *Client) SFTP() *sftp.Client {
 // Getwd returns the remote working directory.
 func (c *Client) Getwd() (string, error) { return c.sftpClient.Getwd() }
 
+// Stat reports whether a remote path exists and is accessible. The rz/sz
+// fallback uses it to reject missing files before starting a transfer.
+func (c *Client) Stat(remotePath string) error {
+	_, err := c.sftpClient.Stat(remotePath)
+	return err
+}
+
 // Upload uploads a local file or directory to the remote path.
 func (c *Client) Upload(localPath, remotePath string) error {
 	return uploadFile(c.sftpClient, localPath, remotePath, c.resetTimeout, c.progress, c.resume)
