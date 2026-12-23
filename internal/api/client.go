@@ -196,11 +196,20 @@ func (c *Client) Shell() error {
 // an *transfer.Client for file uploads/downloads. The returned transfer.Client must be
 // closed when done; closing it does not close the underlying SSH connection.
 func (c *Client) SFTP() (*transfer.Client, error) {
+	return c.SFTPWithProgress(c.progress)
+}
+
+// SFTPWithProgress opens an SFTP sub-channel like SFTP, but uses progress for
+// this sub-client's uploads and downloads instead of the callback configured
+// on the Client. Each sub-client has its own callback, so independent transfers
+// on the same SSH connection can report progress separately. A nil progress
+// disables progress reporting for the returned sub-client.
+func (c *Client) SFTPWithProgress(progress ProgressFunc) (*transfer.Client, error) {
 	sftpClient, err := sftp.NewClient(c.sshClient)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create SFTP client: %w", err)
 	}
-	return transfer.New(sftpClient, c.resetTimeout, c.progress, c.resume), nil
+	return transfer.New(sftpClient, c.resetTimeout, progress, c.resume), nil
 }
 
 // LocalForward creates a local port forward over this connection.

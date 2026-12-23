@@ -27,6 +27,7 @@ func TestREADMEConfigConstruction(t *testing.T) {
 		ExecCapture(string) (string, string, int, error)
 		Shell() error
 		SFTP() (*sshpass.SFTPClient, error)
+		SFTPWithProgress(sshpass.ProgressFunc) (*sshpass.SFTPClient, error)
 		LocalForward(string, string) (*sshpass.Forwarder, error)
 		RemoteForward(string, string) (*sshpass.Forwarder, error)
 		Close() error

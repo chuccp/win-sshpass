@@ -61,10 +61,24 @@ type mcpTool struct {
 var mcpTools = []mcpTool{
 	{
 		Name:        "ssh_exec",
-		Description: "Run a command in the connected SSH account and return stdout, stderr, and the exit code.",
+		Description: "Run a command synchronously in the connected SSH account, wait for completion, and return stdout, stderr, and the exit code. For long-running commands, use ssh_exec_async and poll ssh_exec_status.",
 		InputSchema: objectSchema(map[string]any{
 			"command": stringSchema("Command to execute"),
 		}, []string{"command"}),
+	},
+	{
+		Name:        "ssh_exec_async",
+		Description: "Start a command asynchronously in a new SSH session and return immediately with a job_id. Poll ssh_exec_status to read growing stdout/stderr while it runs and the final exit code.",
+		InputSchema: objectSchema(map[string]any{
+			"command": stringSchema("Command to execute"),
+		}, []string{"command"}),
+	},
+	{
+		Name:        "ssh_exec_status",
+		Description: "Get the status, captured stdout/stderr (including partial output while running), and final exit code of an ssh_exec_async job.",
+		InputSchema: objectSchema(map[string]any{
+			"job_id": stringSchema("Command job ID returned by ssh_exec_async"),
+		}, []string{"job_id"}),
 	},
 	{
 		Name:        "sftp_list",
@@ -89,6 +103,29 @@ var mcpTools = []mcpTool{
 			"content":  stringSchema("File content"),
 			"encoding": map[string]any{"type": "string", "enum": []string{"text", "base64"}, "default": "text"},
 		}, []string{"path", "content"}),
+	},
+	{
+		Name:        "sftp_upload",
+		Description: "Start an asynchronous upload of one local regular file to a remote path. Returns immediately with a job_id; poll sftp_transfer_status for progress.",
+		InputSchema: objectSchema(map[string]any{
+			"local_path":  stringSchema("Local regular file path on the machine running win-sshpass"),
+			"remote_path": stringSchema("Remote destination file path, or an existing remote directory"),
+		}, []string{"local_path", "remote_path"}),
+	},
+	{
+		Name:        "sftp_download",
+		Description: "Start an asynchronous download of one remote regular file to a local path. Returns immediately with a job_id; poll sftp_transfer_status for progress.",
+		InputSchema: objectSchema(map[string]any{
+			"remote_path": stringSchema("Remote regular file path"),
+			"local_path":  stringSchema("Local destination file path on the machine running win-sshpass, or an existing local directory"),
+		}, []string{"remote_path", "local_path"}),
+	},
+	{
+		Name:        "sftp_transfer_status",
+		Description: "Get the status, byte counts, and percentage of an asynchronous sftp_upload or sftp_download job.",
+		InputSchema: objectSchema(map[string]any{
+			"job_id": stringSchema("Transfer job ID returned by sftp_upload or sftp_download"),
+		}, []string{"job_id"}),
 	},
 	{
 		Name:        "sftp_mkdir",
@@ -289,6 +326,10 @@ func (a *webApp) callMCPTool(session *webSession, name string, rawArgs json.RawM
 			},
 			IsError: exitCode != 0,
 		}
+	case "ssh_exec_async":
+		return a.startMCPCommand(session, rawArgs)
+	case "ssh_exec_status":
+		return a.mcpCommandStatus(session, rawArgs)
 	case "sftp_list":
 		var args struct {
 			Path string `json:"path"`
@@ -417,6 +458,12 @@ func (a *webApp) callMCPTool(session *webSession, name string, rawArgs json.RawM
 			Content:           []mcpContent{{Type: "text", Text: fmt.Sprintf("wrote %d bytes to %s", written, remotePath)}},
 			StructuredContent: map[string]any{"path": remotePath, "bytes": written},
 		}
+	case "sftp_upload":
+		return a.startMCPTransfer(session, transferDirectionUpload, rawArgs)
+	case "sftp_download":
+		return a.startMCPTransfer(session, transferDirectionDownload, rawArgs)
+	case "sftp_transfer_status":
+		return a.mcpTransferStatus(session, rawArgs)
 	case "sftp_mkdir":
 		var args struct {
 			Path string `json:"path"`

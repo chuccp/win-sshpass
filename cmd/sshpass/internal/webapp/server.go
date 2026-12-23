@@ -51,6 +51,10 @@ type webSession struct {
 	user     string
 	lastUsed time.Time
 	mu       sync.Mutex
+
+	jobsMu       sync.Mutex
+	transferJobs map[string]*mcpTransferJob
+	commandJobs  map[string]*mcpCommandJob
 }
 
 type webApp struct {
