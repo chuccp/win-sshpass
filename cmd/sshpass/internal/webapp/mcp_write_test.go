@@ -64,3 +64,23 @@ func TestMCPSftpWriteAcceptsMoreThanWebJSONBodyLimit(t *testing.T) {
 		t.Fatalf("sftp_write staged %d bytes, want %d", files.createdBuf.Len(), len(content))
 	}
 }
+
+func TestMCPSftpWriteRequiresContentAndKnownEncoding(t *testing.T) {
+	for name, arguments := range map[string]map[string]any{
+		"missing content":  {"path": "/home/root/file.txt"},
+		"null content":     {"path": "/home/root/file.txt", "content": nil},
+		"unknown encoding": {"path": "/home/root/file.txt", "content": "x", "encoding": "rot13"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			files := &fakeWebFileSystem{}
+			app, sessionID := newMCPWriteTestApp(t, files)
+			out := callMCPCommandToolForTest(t, app, sessionID, "sftp_write", arguments)
+			if !out.IsError {
+				t.Fatalf("sftp_write accepted invalid arguments: %+v", out)
+			}
+			if files.created != "" || files.replacedTo != "" {
+				t.Fatalf("invalid sftp_write touched the filesystem: created=%q replaced=%q", files.created, files.replacedTo)
+			}
+		})
+	}
+}

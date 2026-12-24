@@ -1,6 +1,7 @@
 package transfer
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
@@ -210,25 +211,38 @@ func uploadSingleFile(sftpClient *sftp.Client, localPath, remotePath string, res
 		if info, statErr := sftpClient.Stat(remotePath); statErr == nil {
 			remoteSize := info.Size()
 			if remoteSize == fileSize {
-				// already fully uploaded — nothing to do
-				if progress != nil {
-					progress(desc, fileSize, fileSize)
+				matches, cmpErr := remoteMatchesLocalPrefix(sftpClient, remotePath, localFile, fileSize)
+				if cmpErr != nil {
+					return fmt.Errorf("failed to verify remote file for resume: %w", cmpErr)
 				}
-				return nil
+				if matches {
+					// Content is identical, not merely the same size.
+					if progress != nil {
+						progress(desc, fileSize, fileSize)
+					}
+					return nil
+				}
 			}
 			if remoteSize < fileSize {
-				// partial file exists — seek local and append to remote
-				atomicUpload = false
-				offset = remoteSize
-				if _, seekErr := localFile.Seek(offset, io.SeekStart); seekErr != nil {
-					return fmt.Errorf("failed to seek local file for resume: %w", seekErr)
+				matches, cmpErr := remoteMatchesLocalPrefix(sftpClient, remotePath, localFile, remoteSize)
+				if cmpErr != nil {
+					return fmt.Errorf("failed to verify remote file prefix for resume: %w", cmpErr)
 				}
-				remoteFile, err = sftpClient.OpenFile(remotePath, os.O_WRONLY)
-				if err != nil {
-					return fmt.Errorf("failed to open remote file for resume: %w", err)
-				}
-				if _, seekErr := remoteFile.Seek(offset, io.SeekStart); seekErr != nil {
-					return fmt.Errorf("failed to seek remote file for resume: %w", seekErr)
+				if matches {
+					// partial file exists and its prefix matches — append.
+					atomicUpload = false
+					offset = remoteSize
+					if _, seekErr := localFile.Seek(offset, io.SeekStart); seekErr != nil {
+						return fmt.Errorf("failed to seek local file for resume: %w", seekErr)
+					}
+					remoteFile, err = sftpClient.OpenFile(remotePath, os.O_WRONLY)
+					if err != nil {
+						return fmt.Errorf("failed to open remote file for resume: %w", err)
+					}
+					if _, seekErr := remoteFile.Seek(offset, io.SeekStart); seekErr != nil {
+						_ = remoteFile.Close()
+						return fmt.Errorf("failed to seek remote file for resume: %w", seekErr)
+					}
 				}
 			}
 		}
@@ -245,7 +259,6 @@ func uploadSingleFile(sftpClient *sftp.Client, localPath, remotePath string, res
 			return fmt.Errorf("failed to create remote temporary file: %w", err)
 		}
 	}
-	defer remoteFile.Close()
 	if tempPath != "" {
 		defer func() {
 			if tempPath != "" {
@@ -253,6 +266,9 @@ func uploadSingleFile(sftpClient *sftp.Client, localPath, remotePath string, res
 			}
 		}()
 	}
+	// Declared after the temp cleanup so LIFO defers close the file before
+	// removing it; some SFTP servers cannot delete a still-open temp file.
+	defer remoteFile.Close()
 
 	// build the write pipeline: progress counter -> timeout reset -> remote file
 	var w io.Writer = remoteFile
@@ -289,10 +305,7 @@ func newRemoteUploadTempPath(remotePath string) (string, error) {
 // replaceRemoteFile prefers OpenSSH's atomic POSIX rename extension and falls
 // back to the standard SFTP rename (which some servers implement atomically).
 func replaceRemoteFile(client *sftp.Client, oldPath, newPath string) error {
-	if err := client.PosixRename(oldPath, newPath); err == nil {
-		return nil
-	}
-	return client.Rename(oldPath, newPath)
+	return ReplaceFilePreservingMetadata(client, oldPath, newPath)
 }
 
 // uploadDirectory uploads an entire directory
@@ -310,14 +323,22 @@ func uploadDirectoryInto(sftpClient *sftp.Client, localPath, remoteDir string, r
 		return fmt.Errorf("failed to create remote directory: %w", err)
 	}
 
+	// filepath.Walk does not follow a symlink/junction at its root even though
+	// uploadFile used os.Stat (which does). Resolve only the root so a link to
+	// a directory uploads the directory's contents under the requested name.
+	walkRoot := localPath
+	if resolved, err := filepath.EvalSymlinks(localPath); err == nil {
+		walkRoot = resolved
+	}
+
 	// walk local directory
-	return filepath.Walk(localPath, func(filePath string, info os.FileInfo, err error) error {
+	return filepath.Walk(walkRoot, func(filePath string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
 
 		// calculate relative path
-		relPath, err := filepath.Rel(localPath, filePath)
+		relPath, err := filepath.Rel(walkRoot, filePath)
 		if err != nil {
 			return err
 		}
@@ -358,7 +379,16 @@ func downloadSingleFile(sftpClient *sftp.Client, remotePath, localPath string, r
 	// check if local path is a directory
 	localFileInfo, err := os.Stat(localPath)
 	if err == nil && localFileInfo.IsDir() {
-		localPath = joinLocalPath(localPath, remoteBaseName(remotePath))
+		root := localPath
+		localPath, err = safeLocalJoin(localPath, remoteBaseName(remotePath))
+		if err != nil {
+			return fmt.Errorf("unsafe remote path %q: %w", remotePath, err)
+		}
+		if err := ensureNoLocalReparse(root, localPath); err != nil {
+			return fmt.Errorf("unsafe local destination %q: %w", localPath, err)
+		}
+	} else if info, lstatErr := os.Lstat(localPath); lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("unsafe local destination %q: symbolic links and junctions are not followed", localPath)
 	}
 
 	// ensure local directory exists
@@ -389,11 +419,23 @@ func downloadSingleFile(sftpClient *sftp.Client, remotePath, localPath string, r
 		if info, statErr := os.Stat(localPath); statErr == nil {
 			localSize := info.Size()
 			if localSize == fileSize {
-				// already fully downloaded — nothing to do
-				if progress != nil {
-					progress(desc, fileSize, fileSize)
+				matches, cmpErr := remoteMatchesLocalFile(remoteFile, localPath, fileSize)
+				if cmpErr != nil {
+					return fmt.Errorf("failed to verify local file for resume: %w", cmpErr)
 				}
-				return nil
+				if matches {
+					if progress != nil {
+						progress(desc, fileSize, fileSize)
+					}
+					return nil
+				}
+				if _, seekErr := remoteFile.Seek(0, io.SeekStart); seekErr != nil {
+					return fmt.Errorf("failed to rewind remote file after resume check: %w", seekErr)
+				}
+				localFile, err = os.Create(localPath)
+				if err != nil {
+					return fmt.Errorf("failed to reset mismatched local file: %w", err)
+				}
 			}
 			if localSize > fileSize {
 				// A stale local file from a longer/older remote file cannot be
@@ -402,15 +444,31 @@ func downloadSingleFile(sftpClient *sftp.Client, remotePath, localPath string, r
 				if err != nil {
 					return fmt.Errorf("failed to reset oversized local file: %w", err)
 				}
-			} else {
-				// partial file exists — seek remote and append to local
-				offset = localSize
-				if _, seekErr := remoteFile.Seek(offset, io.SeekStart); seekErr != nil {
-					return fmt.Errorf("failed to seek remote file for resume: %w", seekErr)
+			} else if localSize < fileSize {
+				matches, cmpErr := remoteMatchesLocalFile(remoteFile, localPath, localSize)
+				if cmpErr != nil {
+					return fmt.Errorf("failed to verify local file prefix for resume: %w", cmpErr)
 				}
-				localFile, err = os.OpenFile(localPath, os.O_WRONLY|os.O_APPEND, 0644)
-				if err != nil {
-					return fmt.Errorf("failed to open local file for append: %w", err)
+				if matches {
+					// partial file exists and its prefix matches — append.
+					offset = localSize
+					if _, seekErr := remoteFile.Seek(offset, io.SeekStart); seekErr != nil {
+						return fmt.Errorf("failed to seek remote file for resume: %w", seekErr)
+					}
+					localFile, err = os.OpenFile(localPath, os.O_WRONLY|os.O_APPEND, 0644)
+					if err != nil {
+						return fmt.Errorf("failed to open local file for append: %w", err)
+					}
+				} else {
+					// The partial local file is not a prefix of the remote
+					// file. Appending would corrupt it; restart from zero.
+					if _, seekErr := remoteFile.Seek(0, io.SeekStart); seekErr != nil {
+						return fmt.Errorf("failed to rewind remote file after resume check: %w", seekErr)
+					}
+					localFile, err = os.Create(localPath)
+					if err != nil {
+						return fmt.Errorf("failed to reset mismatched local file: %w", err)
+					}
 				}
 			}
 		} else {
@@ -447,6 +505,59 @@ func downloadSingleFile(sftpClient *sftp.Client, remotePath, localPath string, r
 	return nil
 }
 
+func equalReaderPrefix(a, b io.Reader, n int64) (bool, error) {
+	bufA := make([]byte, 64<<10)
+	bufB := make([]byte, 64<<10)
+	for n > 0 {
+		chunk := int64(len(bufA))
+		if n < chunk {
+			chunk = n
+		}
+		if _, err := io.ReadFull(a, bufA[:chunk]); err != nil {
+			return false, err
+		}
+		if _, err := io.ReadFull(b, bufB[:chunk]); err != nil {
+			return false, err
+		}
+		if !bytes.Equal(bufA[:chunk], bufB[:chunk]) {
+			return false, nil
+		}
+		n -= chunk
+	}
+	return true, nil
+}
+
+func remoteMatchesLocalPrefix(sftpClient *sftp.Client, remotePath string, localFile *os.File, n int64) (bool, error) {
+	if n == 0 {
+		return true, nil
+	}
+	if _, err := localFile.Seek(0, io.SeekStart); err != nil {
+		return false, err
+	}
+	defer localFile.Seek(0, io.SeekStart)
+	remoteFile, err := sftpClient.Open(remotePath)
+	if err != nil {
+		return false, err
+	}
+	defer remoteFile.Close()
+	return equalReaderPrefix(remoteFile, localFile, n)
+}
+
+func remoteMatchesLocalFile(remoteFile *sftp.File, localPath string, n int64) (bool, error) {
+	if n == 0 {
+		return true, nil
+	}
+	if _, err := remoteFile.Seek(0, io.SeekStart); err != nil {
+		return false, err
+	}
+	localFile, err := os.Open(localPath)
+	if err != nil {
+		return false, err
+	}
+	defer localFile.Close()
+	return equalReaderPrefix(remoteFile, localFile, n)
+}
+
 // downloadDirectory downloads an entire directory
 func downloadDirectory(sftpClient *sftp.Client, remotePath, localPath string, resetTimeout func(), progress ProgressFunc, resume bool) error {
 	// get remote directory name (trim trailing / to avoid remoteBaseName returning empty string)
@@ -458,8 +569,12 @@ func downloadDirectory(sftpClient *sftp.Client, remotePath, localPath string, re
 
 	// ensure local directory exists
 	localDir := localPath
+	var err error
 	if remoteBase != "" {
-		localDir = joinLocalPath(localPath, remoteBase)
+		localDir, err = safeLocalJoin(localPath, remoteBase)
+		if err != nil {
+			return fmt.Errorf("unsafe remote path %q: %w", remotePath, err)
+		}
 	}
 	return downloadDirectoryInto(sftpClient, remoteRoot, localDir, resetTimeout, progress, resume)
 }
@@ -469,6 +584,12 @@ func downloadDirectoryInto(sftpClient *sftp.Client, remoteRoot, localDir string,
 		return fmt.Errorf("failed to create local directory: %w", err)
 	}
 
+	// Walkers may return cleaned paths. Clean the root the same way before
+	// using it as a prefix, otherwise roots containing "./" or ".." produce
+	// nested duplicate local paths.
+	if remoteRoot != "" {
+		remoteRoot = strings.TrimRight(path.Clean(remoteRoot), "/")
+	}
 	// ensure remote path ends with / for relative path calculation
 	remotePath := remoteRoot + "/"
 
@@ -493,6 +614,9 @@ func downloadDirectoryInto(sftpClient *sftp.Client, remoteRoot, localDir string,
 		localFullPath, err := safeLocalJoin(localDir, relPath)
 		if err != nil {
 			return fmt.Errorf("unsafe remote path %q: %w", remoteFilePath, err)
+		}
+		if err := ensureNoLocalReparse(localDir, localFullPath); err != nil {
+			return fmt.Errorf("unsafe local destination %q: %w", localFullPath, err)
 		}
 
 		info := walker.Stat()
@@ -534,6 +658,45 @@ func safeLocalJoin(root, rel string) (string, error) {
 		return "", fmt.Errorf("path escapes destination directory")
 	}
 	return candidate, nil
+}
+
+// ensureNoLocalReparse rejects existing symlinks or Windows junction/reparse
+// points below root. A lexical containment check alone is insufficient because
+// os.MkdirAll/os.Create would follow such an entry outside the destination.
+func ensureNoLocalReparse(root, candidate string) error {
+	absoluteRoot, err := filepath.Abs(root)
+	if err != nil {
+		return err
+	}
+	absoluteCandidate, err := filepath.Abs(candidate)
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(absoluteRoot, absoluteCandidate)
+	if err != nil {
+		return err
+	}
+	if rel == "." {
+		return nil
+	}
+	current := absoluteRoot
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		current = filepath.Join(current, part)
+		info, err := os.Lstat(current)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("path contains a symbolic link or junction: %s", current)
+		}
+	}
+	return nil
 }
 
 func remoteBaseName(p string) string { return path.Base(p) }

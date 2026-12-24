@@ -250,6 +250,8 @@ func (a *webApp) handleMCP(w http.ResponseWriter, r *http.Request) {
 			writeMCPResponse(w, request.ID, nil, &mcpError{Code: -32003, Message: "MCP SSH session not found"})
 			return
 		}
+		release := a.beginSessionOperation(session)
+		defer release()
 		var params struct {
 			Name      string          `json:"name"`
 			Arguments json.RawMessage `json:"arguments"`
@@ -435,20 +437,27 @@ func (a *webApp) callMCPTool(session *webSession, name string, rawArgs json.RawM
 		}
 	case "sftp_write":
 		var args struct {
-			Path     string `json:"path"`
-			Content  string `json:"content"`
-			Encoding string `json:"encoding"`
+			Path     string  `json:"path"`
+			Content  *string `json:"content"`
+			Encoding string  `json:"encoding"`
 		}
 		if err := json.Unmarshal(rawArgs, &args); err != nil || strings.TrimSpace(args.Path) == "" {
 			return mcpToolError("path is required")
 		}
-		data := []byte(args.Content)
-		if args.Encoding == "base64" {
-			decoded, err := base64.StdEncoding.DecodeString(args.Content)
+		if args.Content == nil {
+			return mcpToolError("content is required")
+		}
+		data := []byte(*args.Content)
+		switch args.Encoding {
+		case "", "text":
+		case "base64":
+			decoded, err := base64.StdEncoding.DecodeString(*args.Content)
 			if err != nil {
 				return mcpToolError("invalid base64 content: " + err.Error())
 			}
 			data = decoded
+		default:
+			return mcpToolError("invalid encoding: " + args.Encoding)
 		}
 		if len(data) > mcpWriteLimit {
 			return mcpToolError(fmt.Sprintf("content exceeds %d bytes", mcpWriteLimit))

@@ -286,6 +286,61 @@ func TestDownloadSingleFileResumeTruncatesOversizedDestination(t *testing.T) {
 	}
 }
 
+func TestUploadSingleFileResumeDoesNotTrustSizeOrPrefix(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		local  string
+		remote string
+	}{
+		{"equal size different content", "AAAA", "BBBB"},
+		{"different prefix", "AAAA", "BB"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, root := newTestSFTPClient(t)
+			local := filepath.Join(t.TempDir(), "source.bin")
+			if err := os.WriteFile(local, []byte(tc.local), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, "remote.bin"), []byte(tc.remote), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := uploadSingleFile(client, local, "remote.bin", nil, nil, true); err != nil {
+				t.Fatalf("uploadSingleFile failed: %v", err)
+			}
+			got, err := os.ReadFile(filepath.Join(root, "remote.bin"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tc.local {
+				t.Errorf("remote content = %q, want %q", got, tc.local)
+			}
+		})
+	}
+}
+
+func TestDownloadSingleFileResumeDoesNotTrustSizeOrPrefix(t *testing.T) {
+	client, root := newTestSFTPClient(t)
+	if err := os.WriteFile(filepath.Join(root, "remote.bin"), []byte("REMOTE"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, existing := range []string{"WRONG!", "WR"} {
+		local := filepath.Join(t.TempDir(), "download.bin")
+		if err := os.WriteFile(local, []byte(existing), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := downloadSingleFile(client, "remote.bin", local, nil, nil, true); err != nil {
+			t.Fatalf("downloadSingleFile failed: %v", err)
+		}
+		got, err := os.ReadFile(local)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != "REMOTE" {
+			t.Errorf("local content after resume from %q = %q, want REMOTE", existing, got)
+		}
+	}
+}
+
 func TestUploadDownloadDirectoryRoundTrip(t *testing.T) {
 	client, root := newTestSFTPClient(t)
 	source := filepath.Join(t.TempDir(), "package")

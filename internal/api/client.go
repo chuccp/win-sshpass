@@ -7,6 +7,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/chuccp/win-sshpass/internal/config"
 	"github.com/chuccp/win-sshpass/internal/connect"
@@ -85,7 +86,11 @@ func NewClient(cfg *config.Config, opts ...Option) (*Client, error) {
 		c.logger = slog.New(slog.NewTextHandler(c.stderr, nil))
 	}
 
-	sshClient, err := connect.DialWithLogger(cfg, c.logger)
+	var connectDeadline time.Time
+	if cfg.Timeout > 0 {
+		connectDeadline = time.Now().Add(time.Duration(cfg.Timeout) * time.Second)
+	}
+	sshClient, err := connect.DialWithLoggerDeadline(cfg, c.logger, connectDeadline)
 	if err != nil {
 		return nil, err
 	}
@@ -102,10 +107,18 @@ func NewClient(cfg *config.Config, opts ...Option) (*Client, error) {
 
 	// set up operation timeout (timer resets on each data transfer; closes the
 	// connection when it fires).
-	c.resetTimeout, c.stopTimer = setupOperationTimeout(c.logger, func() {
+	timeoutDuration := time.Duration(cfg.Timeout) * time.Second
+	if !connectDeadline.IsZero() {
+		timeoutDuration = time.Until(connectDeadline)
+		if timeoutDuration <= 0 {
+			sshClient.Close()
+			return nil, fmt.Errorf("operation timed out during connection setup")
+		}
+	}
+	c.resetTimeout, c.stopTimer = setupOperationTimeoutDuration(c.logger, func() {
 		c.timedOut.Store(true)
 		c.sshClient.Close()
-	}, cfg.Timeout)
+	}, timeoutDuration)
 
 	if c.signal {
 		// Register an interrupt handler that closes the connection so the main
@@ -260,15 +273,19 @@ func (c *Client) Close() error {
 		if c.stopTimer != nil {
 			c.stopTimer()
 		}
+		// Close the SSH connection before waiting for forwarder shutdown.
+		// Remote-forward cancellation uses a wantReply request, which can
+		// block forever on a half-open connection; closing the client first
+		// makes that request fail immediately.
+		if c.sshClient != nil {
+			c.closeErr = c.sshClient.Close()
+		}
 		c.forwardersMu.Lock()
 		forwarders := append([]*forward.Forwarder(nil), c.forwarders...)
 		c.forwarders = nil
 		c.forwardersMu.Unlock()
 		for _, f := range forwarders {
 			_ = f.Close()
-		}
-		if c.sshClient != nil {
-			c.closeErr = c.sshClient.Close()
 		}
 		if c.agentConn != nil {
 			c.agentConn.Close()

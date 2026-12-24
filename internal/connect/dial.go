@@ -29,6 +29,12 @@ func Dial(cfg *config.Config) (*ssh.Client, error) {
 // DialWithLogger is the implementation of Dial that logs retry/backoff messages via the
 // given logger, so NewClient can honor WithLogger for diagnostic output.
 func DialWithLogger(cfg *config.Config, logger *slog.Logger) (*ssh.Client, error) {
+	return DialWithLoggerDeadline(cfg, logger, time.Time{})
+}
+
+// DialWithLoggerDeadline is DialWithLogger with an absolute overall deadline
+// (zero means unbounded). The deadline covers every retry attempt and backoff.
+func DialWithLoggerDeadline(cfg *config.Config, logger *slog.Logger, deadline time.Time) (*ssh.Client, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("config must not be nil")
 	}
@@ -133,10 +139,27 @@ func DialWithLogger(cfg *config.Config, logger *slog.Logger) (*ssh.Client, error
 				delay = 30 * time.Second
 			}
 			logger.Info("retrying connection", "attempt", i+1, "total", attempts, "delay", delay)
+			if !deadline.IsZero() {
+				remaining := time.Until(deadline)
+				if remaining <= 0 {
+					return nil, fmt.Errorf("connection setup timed out")
+				}
+				if delay >= remaining {
+					time.Sleep(remaining)
+					return nil, fmt.Errorf("connection setup timed out")
+				}
+			}
 			time.Sleep(delay)
 		}
 
-		client, err := dialAndHandshake(address, sshConfig, cfg.ConnectTimeout, cfg.ProxyURL)
+		attemptDeadline := time.Time{}
+		if cfg.ConnectTimeout > 0 {
+			attemptDeadline = time.Now().Add(time.Duration(cfg.ConnectTimeout) * time.Second)
+		}
+		if !deadline.IsZero() && (attemptDeadline.IsZero() || deadline.Before(attemptDeadline)) {
+			attemptDeadline = deadline
+		}
+		client, err := dialAndHandshakeDeadline(address, sshConfig, attemptDeadline, cfg.ProxyURL)
 		if err == nil {
 			return client, nil
 		}
@@ -160,6 +183,10 @@ func dialAndHandshake(address string, sshConfig *ssh.ClientConfig, connectTimeou
 	if connectTimeout > 0 {
 		deadline = time.Now().Add(time.Duration(connectTimeout) * time.Second)
 	}
+	return dialAndHandshakeDeadline(address, sshConfig, deadline, proxyURL)
+}
+
+func dialAndHandshakeDeadline(address string, sshConfig *ssh.ClientConfig, deadline time.Time, proxyURL string) (*ssh.Client, error) {
 	var conn net.Conn
 	var err error
 	if proxyURL != "" {

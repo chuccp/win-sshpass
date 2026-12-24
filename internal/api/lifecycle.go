@@ -8,10 +8,13 @@ import (
 )
 
 func setupOperationTimeout(logger *slog.Logger, closeFn func(), timeout int) (reset func(), stop func()) {
-	if timeout > 0 {
-		duration := time.Duration(timeout) * time.Second
+	return setupOperationTimeoutDuration(logger, closeFn, time.Duration(timeout)*time.Second)
+}
+
+func setupOperationTimeoutDuration(logger *slog.Logger, closeFn func(), duration time.Duration) (reset func(), stop func()) {
+	if duration > 0 {
 		timer := time.AfterFunc(duration, func() {
-			logger.Warn("operation timed out", "timeout", timeout)
+			logger.Warn("operation timed out", "timeout", duration)
 			closeFn()
 		})
 		reset = func() { timer.Reset(duration) }

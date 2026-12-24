@@ -160,7 +160,7 @@ func RunRsync(open OpenTransfer, args []string) error {
 		}
 		for _, lf := range localArgs {
 			multi := len(localArgs) > 1
-			if err := uploadEntry(conn, lf, rPath, multi, !multi && hasTrailingSeparator(lf)); err != nil {
+			if err := uploadEntry(conn, lf, rPath, multi, hasTrailingSeparator(lf)); err != nil {
 				return err
 			}
 		}
@@ -210,13 +210,16 @@ func hasTrailingSeparator(p string) bool {
 // when it is an existing directory, the source basename is appended.
 func uploadEntry(conn FileTransfer, localPath, remotePath string, multi, contents bool) error {
 	info, err := os.Stat(localPath)
-	if err != nil || !info.IsDir() || multi {
+	if err != nil || !info.IsDir() {
 		return conn.Upload(localPath, remotePath)
 	}
 	if contents {
 		if transfer, ok := conn.(directoryContentsTransfer); ok {
 			return transfer.UploadDirectoryContents(localPath, remotePath)
 		}
+		return conn.Upload(localPath, remotePath)
+	}
+	if multi {
 		return conn.Upload(localPath, remotePath)
 	}
 	if strings.HasSuffix(remotePath, "/") {

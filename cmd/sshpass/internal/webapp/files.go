@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	sshpass "github.com/chuccp/win-sshpass"
+	"github.com/chuccp/win-sshpass/internal/transfer"
 	"github.com/pkg/sftp"
 )
 
@@ -67,12 +68,7 @@ func (f *sftpWebFileSystem) ReadDir(p string) ([]os.FileInfo, error) { return f.
 func (f *sftpWebFileSystem) Open(p string) (io.ReadCloser, error)    { return f.client.Open(p) }
 func (f *sftpWebFileSystem) Create(p string) (io.WriteCloser, error) { return f.client.Create(p) }
 func (f *sftpWebFileSystem) ReplaceFile(oldPath, newPath string) error {
-	if err := f.client.PosixRename(oldPath, newPath); err == nil {
-		return nil
-	} else if renameErr := f.client.Rename(oldPath, newPath); renameErr != nil {
-		return fmt.Errorf("cannot replace %s: %w", newPath, err)
-	}
-	return nil
+	return transfer.ReplaceFilePreservingMetadata(f.client, oldPath, newPath)
 }
 func (f *sftpWebFileSystem) Stat(p string) (os.FileInfo, error) { return f.client.Stat(p) }
 func (f *sftpWebFileSystem) MkdirAll(p string) error            { return f.client.MkdirAll(p) }
@@ -91,30 +87,34 @@ type webRemoteEntry struct {
 	ModTime int64  `json:"mod_time"`
 }
 
-func (a *webApp) fileSystemForRequest(w http.ResponseWriter, r *http.Request) (webFileSystem, *webSession, bool) {
+func (a *webApp) fileSystemForRequest(w http.ResponseWriter, r *http.Request) (webFileSystem, *webSession, func(), bool) {
 	session := a.sessionFromRequest(r)
 	if session == nil {
 		webError(w, "not connected", http.StatusUnauthorized)
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
+	release := a.beginSessionOperation(session)
 	provider, ok := session.client.(webFileProvider)
 	if !ok {
 		webError(w, "file manager is unavailable for this connection", http.StatusNotImplemented)
-		return nil, session, false
+		release()
+		return nil, session, nil, false
 	}
 	files, err := provider.FileSystem()
 	if err != nil {
+		release()
 		webError(w, "cannot open SFTP file manager: "+err.Error(), http.StatusBadGateway)
-		return nil, session, false
+		return nil, session, nil, false
 	}
-	return files, session, true
+	return files, session, release, true
 }
 
 func (a *webApp) handleFiles(w http.ResponseWriter, r *http.Request) {
-	files, _, ok := a.fileSystemForRequest(w, r)
+	files, _, release, ok := a.fileSystemForRequest(w, r)
 	if !ok {
 		return
 	}
+	defer release()
 	defer files.Close()
 
 	current := strings.TrimSpace(r.URL.Query().Get("path"))
@@ -156,10 +156,11 @@ func (a *webApp) handleFiles(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *webApp) handleDownload(w http.ResponseWriter, r *http.Request) {
-	files, _, ok := a.fileSystemForRequest(w, r)
+	files, _, release, ok := a.fileSystemForRequest(w, r)
 	if !ok {
 		return
 	}
+	defer release()
 	defer files.Close()
 
 	remotePath := strings.TrimSpace(r.URL.Query().Get("path"))
@@ -197,10 +198,11 @@ func (a *webApp) handleUpload(w http.ResponseWriter, r *http.Request) {
 		webError(w, "cross-origin request rejected", http.StatusForbidden)
 		return
 	}
-	files, _, ok := a.fileSystemForRequest(w, r)
+	files, _, release, ok := a.fileSystemForRequest(w, r)
 	if !ok {
 		return
 	}
+	defer release()
 	defer files.Close()
 
 	r.Body = http.MaxBytesReader(w, r.Body, webMaxUploadBytes)
@@ -362,10 +364,11 @@ func (a *webApp) handleMkdir(w http.ResponseWriter, r *http.Request) {
 		webError(w, "path is required", http.StatusBadRequest)
 		return
 	}
-	files, _, ok := a.fileSystemForRequest(w, r)
+	files, _, release, ok := a.fileSystemForRequest(w, r)
 	if !ok {
 		return
 	}
+	defer release()
 	defer files.Close()
 	if err := files.MkdirAll(path.Clean(request.Path)); err != nil {
 		webError(w, "cannot create directory: "+err.Error(), http.StatusBadGateway)
@@ -391,10 +394,11 @@ func (a *webApp) handleDelete(w http.ResponseWriter, r *http.Request) {
 		webError(w, "refusing to delete this path", http.StatusBadRequest)
 		return
 	}
-	files, _, ok := a.fileSystemForRequest(w, r)
+	files, _, release, ok := a.fileSystemForRequest(w, r)
 	if !ok {
 		return
 	}
+	defer release()
 	defer files.Close()
 	info, err := files.Stat(request.Path)
 	if err != nil {

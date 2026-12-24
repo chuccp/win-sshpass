@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path"
 	"path/filepath"
@@ -246,7 +247,11 @@ func (a *webApp) startMCPTransfer(session *webSession, direction string, rawArgs
 		}
 		job.totalBytes = info.Size()
 		if localInfo, statErr := os.Stat(args.LocalPath); statErr == nil && localInfo.IsDir() {
-			job.localPath = filepath.Join(args.LocalPath, path.Base(args.RemotePath))
+			job.localPath, err = safeMCPLocalJoin(args.LocalPath, path.Base(args.RemotePath))
+			if err != nil {
+				_ = handle.Close()
+				return mcpToolError("unsafe remote path: " + err.Error())
+			}
 		}
 	} else {
 		if remoteInfo, statErr := handle.Stat(args.RemotePath); statErr == nil && remoteInfo != nil && remoteInfo.IsDir() {
@@ -269,6 +274,29 @@ func (a *webApp) startMCPTransfer(session *webSession, direction string, rawArgs
 	}()
 
 	return mcpTransferToolResult(job)
+}
+
+// safeMCPLocalJoin resolves an untrusted remote basename below a local target
+// directory. Windows treats backslashes in POSIX remote filenames as path
+// separators, so a bare filepath.Join could escape the chosen directory.
+func safeMCPLocalJoin(root, name string) (string, error) {
+	candidate := filepath.Join(root, name)
+	absoluteRoot, err := filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
+	absoluteCandidate, err := filepath.Abs(candidate)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(absoluteRoot, absoluteCandidate)
+	if err != nil {
+		return "", err
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("path escapes destination directory")
+	}
+	return candidate, nil
 }
 
 func (a *webApp) mcpTransferStatus(session *webSession, rawArgs json.RawMessage) mcpToolResult {

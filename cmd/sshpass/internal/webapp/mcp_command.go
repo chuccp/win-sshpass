@@ -8,6 +8,7 @@ import (
 	"time"
 
 	sshpass "github.com/chuccp/win-sshpass"
+	"github.com/chuccp/win-sshpass/internal/connect"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -48,6 +49,9 @@ func (c *sshpassWebClient) StartCommand(command string, stdout, stderr io.Writer
 	}
 	session.Stdout = stdout
 	session.Stderr = stderr
+	if c.client.Config().AgentForward {
+		connect.RequestAgentForwarding(session)
+	}
 	if err := session.Start(command); err != nil {
 		_ = session.Close()
 		return nil, err

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -28,6 +29,25 @@ type fakeTransferHandle struct {
 	downloads  int
 	lastLocal  string
 	lastRemote string
+}
+
+func TestSafeMCPLocalJoinRejectsParents(t *testing.T) {
+	root := t.TempDir()
+	if _, err := safeMCPLocalJoin(root, ".."+string(filepath.Separator)+"escaped.txt"); err == nil {
+		t.Fatal("safeMCPLocalJoin accepted a parent traversal")
+	}
+	if runtime.GOOS == "windows" {
+		if _, err := safeMCPLocalJoin(root, `..\escaped.txt`); err == nil {
+			t.Fatal("safeMCPLocalJoin accepted a Windows backslash traversal")
+		}
+	}
+	got, err := safeMCPLocalJoin(root, "file.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != filepath.Join(root, "file.txt") {
+		t.Fatalf("safeMCPLocalJoin = %q", got)
+	}
 }
 
 func (h *fakeTransferHandle) Upload(localPath, remotePath string) error {

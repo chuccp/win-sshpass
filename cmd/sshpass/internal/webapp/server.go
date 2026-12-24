@@ -53,12 +53,13 @@ func dialWebClient(config *sshpass.Config) (webExecutor, error) {
 }
 
 type webSession struct {
-	client   webExecutor
-	host     string
-	user     string
-	parentID string // cookie value replaced when this session was created
-	lastUsed time.Time
-	mu       sync.Mutex
+	client    webExecutor
+	host      string
+	user      string
+	parentID  string // cookie value replaced when this session was created
+	lastUsed  time.Time
+	activeOps int // synchronous requests currently running on this session
+	mu        sync.Mutex
 
 	jobsMu        sync.Mutex
 	transferJobs  map[string]*mcpTransferJob
@@ -333,7 +334,7 @@ func (a *webApp) sessionByID(id string) *webSession {
 	a.sessionsMu.Lock()
 	session := a.sessions[id]
 	var expired *webSession
-	if session != nil && now.Sub(session.lastUsed) > webSessionTTL && !session.hasActiveJobs() {
+	if session != nil && now.Sub(session.lastUsed) > webSessionTTL && session.activeOps == 0 && !session.hasActiveJobs() {
 		delete(a.sessions, id)
 		expired = session
 		session = nil
@@ -390,6 +391,24 @@ func (a *webApp) touchSession(id string) bool {
 	return true
 }
 
+// beginSessionOperation protects a synchronous request from the TTL sweeper
+// while it is blocked on a long-running SSH/SFTP operation.
+func (a *webApp) beginSessionOperation(session *webSession) func() {
+	if session == nil {
+		return func() {}
+	}
+	a.sessionsMu.Lock()
+	session.activeOps++
+	a.sessionsMu.Unlock()
+	return func() {
+		a.sessionsMu.Lock()
+		if session.activeOps > 0 {
+			session.activeOps--
+		}
+		a.sessionsMu.Unlock()
+	}
+}
+
 func (a *webApp) expireSessions() {
 	now := a.now()
 	a.sessionsMu.Lock()
@@ -398,7 +417,7 @@ func (a *webApp) expireSessions() {
 		if now.Sub(session.lastUsed) <= webSessionTTL {
 			continue
 		}
-		if session.hasActiveJobs() {
+		if session.activeOps > 0 || session.hasActiveJobs() {
 			session.lastUsed = now
 			continue
 		}
@@ -451,6 +470,8 @@ func (a *webApp) handleExec(w http.ResponseWriter, r *http.Request) {
 		webError(w, "command is required", http.StatusBadRequest)
 		return
 	}
+	release := a.beginSessionOperation(session)
+	defer release()
 
 	session.mu.Lock()
 	stdout, stderr, exitCode, execErr := session.client.ExecCapture(request.Command)

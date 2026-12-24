@@ -95,15 +95,19 @@ func applyParsedSSHConfig(config, parsed *sshpass.Config, userExplicit bool) {
 	}
 	if parsed.Host != "" {
 		config.Host = parsed.Host
-		if parsed.User != "" && userExplicit {
-			config.User = parsed.User
-		}
+	}
+	if parsed.User != "" && userExplicit {
+		config.User = parsed.User
 	}
 	if parsed.Port != "" {
 		config.Port = parsed.Port
 	}
 	if parsed.KeyPath != "" {
 		config.KeyPath = parsed.KeyPath
+	}
+	if parsed.StrictHostKeySet {
+		config.StrictHostKey = parsed.StrictHostKey
+		config.StrictHostKeySet = true
 	}
 	if parsed.Background {
 		config.Background = true
@@ -409,15 +413,22 @@ func Run() {
 			// sshpass style: ssh user@host [command]
 			// Password/key are optional — ssh-agent auto-detection handles auth
 			// when neither is provided.
-			parsed, parsedCommand, parseErr := sshpass.ParseSSHArgsStrict(remainingArgs)
+			var parsed *sshpass.Config
+			var parsedCommand string
+			var parseErr error
+			if *host != "" {
+				parsed, parsedCommand, parseErr = sshpass.ParseSSHArgsWithConfiguredHost(remainingArgs)
+			} else {
+				parsed, parsedCommand, parseErr = sshpass.ParseSSHArgsStrict(remainingArgs)
+			}
 			if parseErr != nil {
 				fatalError("%v", parseErr)
 			}
 			config, cmdToRun = parsed, parsedCommand
-			// if -h flag was used and no user@host found in args, use remaining args as command
+			// If -h supplied the host, the parser's bare-word handling was
+			// disabled so commands like "-h host ls" are not mistaken for hosts.
 			if config.Host == "" && *host != "" {
 				config.Host = *host
-				cmdToRun = sshpass.JoinArgs(remainingArgs)
 			}
 		} else if *host != "" {
 			// read from command line arguments (including file transfer mode).
@@ -497,6 +508,29 @@ func Run() {
 			fatalError("SFTP failed: %v", err)
 		}
 		defer conn.Close()
+
+		if *download {
+			if len(remotePaths) > 1 {
+				for _, lp := range localPaths {
+					info, statErr := os.Stat(lp)
+					if statErr != nil || !info.IsDir() {
+						fatalError("Download destination %q must be an existing directory when downloading multiple files", lp)
+					}
+				}
+			}
+		} else if len(localPaths) > 1 {
+			for _, rp := range remotePaths {
+				isDirectory := strings.HasSuffix(rp, "/")
+				if !isDirectory {
+					if info, statErr := conn.StatInfo(rp); statErr == nil && info != nil {
+						isDirectory = info.IsDir()
+					}
+				}
+				if !isDirectory {
+					fatalError("Upload destination %q must be an existing directory when uploading multiple files", rp)
+				}
+			}
+		}
 
 		var transferDesc string
 		if *download {

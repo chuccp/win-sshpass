@@ -390,6 +390,35 @@ func TestParseSSHArgsStrictHandlesPreHostOptions(t *testing.T) {
 	}
 }
 
+func TestParseSSHArgsStrictHandlesSupportedAndUnsupportedDashO(t *testing.T) {
+	cfg, _, err := ParseSSHArgsStrict([]string{"ssh", "-o", "StrictHostKeyChecking=yes", "-o", "Port=2200", "root@host"})
+	if err != nil {
+		t.Fatalf("ParseSSHArgsStrict supported -o error: %v", err)
+	}
+	if !cfg.StrictHostKey || !cfg.StrictHostKeySet || cfg.Port != "2200" {
+		t.Fatalf("-o settings not applied: %+v", cfg)
+	}
+	if _, _, err := ParseSSHArgsStrict([]string{"ssh", "-o", "ProxyJump=bastion", "root@host"}); err == nil {
+		t.Fatal("unsupported -o ProxyJump was silently accepted")
+	}
+	if _, _, err := ParseSSHArgsStrict([]string{"ssh", "-o", "StrictHostKeyChecking=accept-new", "root@host"}); err == nil {
+		t.Fatal("unsupported StrictHostKeyChecking value was silently accepted")
+	}
+}
+
+func TestParseSSHArgsWithConfiguredHostTreatsBareWordsAsCommand(t *testing.T) {
+	cfg, cmd, err := ParseSSHArgsWithConfiguredHost([]string{"ssh", "-l", "deploy", "-p2222", "ls -la"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Host != "" || cfg.User != "deploy" || cfg.Port != "2222" || cmd != "ls -la" {
+		t.Fatalf("configured-host parse = %+v cmd=%q", cfg, cmd)
+	}
+	if !SSHArgsUserExplicit([]string{"ssh", "-l", "deploy", "ls -la"}) {
+		t.Fatal("bare command somehow cleared explicit user")
+	}
+}
+
 func TestParseSSHArgsIPv6(t *testing.T) {
 	cfg, cmd := ParseSSHArgs([]string{"ssh", "root@[::1]", "whoami"})
 	if cfg.User != "root" || cfg.Host != "[::1]" {

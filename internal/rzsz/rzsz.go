@@ -278,16 +278,33 @@ func (w *outputWriter) Write(p []byte) (int, error) {
 
 	// Check if the new output (including a marker split over reads) contains "not found"
 	if hasNotFound {
-		// Look for rz/sz command in the rolling buffer, near the "not found" line
-		cmd, args := extractCommandFromNotFound(w.monitor.recent)
-		if cmd == "" {
-			// Some terminal/readline modes do not echo the command line. Fall
-			// back to the command actually typed by the user, but still require
-			// that command to be rz/sz: arbitrary output alone must not trigger.
+		// Consume the marker even when it is not actionable. Leaving it in the
+		// carry buffer would let a later, unrelated output chunk (or a newly
+		// typed command) reuse old output as evidence.
+		w.scanCarry = w.scanCarry[:0]
+		// Remote output is untrusted; an echoed prompt plus "not found" can be
+		// printed by any program. Only a fresh rz/sz command actually typed on
+		// the local terminal authorizes a local transfer. The error line must
+		// also name that same command.
+		var cmd string
+		var args []string
+		if w.monitor.mirrored {
 			cmd, args = w.monitor.capturedRzszCommand()
-		}
-		if cmd != "" && len(args) == 0 {
-			args = w.monitor.argsFromCapturedInput(cmd)
+			if cmd == "" || extractNotFoundErrorCommand(w.monitor.recent) != cmd {
+				w.monitor.mu.Unlock()
+				return n, err
+			}
+			w.monitor.clearCapturedRzszCommand()
+		} else {
+			// Compatibility for direct (non-interactive) Monitor use: there is
+			// no local input mirror, so fall back to the echoed command line.
+			cmd, args = extractCommandFromNotFound(w.monitor.recent)
+			if cmd == "" {
+				cmd, args = w.monitor.capturedRzszCommand()
+			}
+			if cmd != "" && len(args) == 0 {
+				args = w.monitor.argsFromCapturedInput(cmd)
+			}
 		}
 		args = sanitizeArgs(args)
 		if cmd != "" {
@@ -492,6 +509,38 @@ func looksLikeShellPrompt(token string) bool {
 	}
 }
 
+// extractNotFoundErrorCommand extracts rz/sz from the shell's error line
+// without requiring a preceding echoed command. It is used to match remote
+// output against a command the user actually typed locally.
+func extractNotFoundErrorCommand(buf []byte) string {
+	s := string(buf)
+	lowerS := asciiLowerString(s)
+	nfIdx := latestNotFoundMarker(lowerS)
+	if nfIdx < 0 {
+		return ""
+	}
+	lineStart := strings.LastIndex(s[:nfIdx], "\n")
+	if lineStart < 0 {
+		lineStart = 0
+	} else {
+		lineStart++
+	}
+	lineEnd := strings.Index(s[nfIdx:], "\n")
+	if lineEnd < 0 {
+		lineEnd = len(s) - nfIdx
+	}
+	nfLine := s[lineStart : nfIdx+lineEnd]
+	for _, candidate := range []string{"rz", "sz"} {
+		for _, field := range strings.Fields(nfLine) {
+			field = strings.TrimSuffix(field, ":")
+			if field == candidate {
+				return candidate
+			}
+		}
+	}
+	return ""
+}
+
 type terminalInputMirror struct {
 	r       io.Reader
 	monitor *Monitor
@@ -653,6 +702,12 @@ func (m *Monitor) capturedRzszCommand() (string, []string) {
 	default:
 		return "", nil
 	}
+}
+
+func (m *Monitor) clearCapturedRzszCommand() {
+	m.inputMu.Lock()
+	m.lastCommand = ""
+	m.inputMu.Unlock()
 }
 
 func argsFromCommandLine(line, command string) []string {
@@ -932,7 +987,7 @@ func (m *Monitor) handleSZ(remotePath, localPath string) {
 		localPath = downloadName(remotePath)
 	}
 	if !confirmedByDialog {
-		if _, err := os.Stat(localPath); err == nil {
+		if info, err := os.Stat(localPath); err == nil && !info.IsDir() {
 			fmt.Fprintf(m.stdout, "Local file %s already exists. Overwrite? [y/N]: ", localPath)
 			answer := strings.ToLower(strings.TrimSpace(m.readLine()))
 			if answer != "y" && answer != "yes" {

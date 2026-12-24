@@ -22,6 +22,12 @@ func ParseSSHArgsStrict(args []string) (*Config, string, error) {
 	return arguments.ParseSSHArgsStrict(args)
 }
 
+// ParseSSHArgsWithConfiguredHost parses options and a command when the host is
+// already supplied by -h or a config file.
+func ParseSSHArgsWithConfiguredHost(args []string) (*Config, string, error) {
+	return arguments.ParseSSHArgsWithConfiguredHost(args)
+}
+
 // SSHArgsUserExplicit reports whether ssh-style args explicitly specify
 // user@host (rather than only a bare host).
 func SSHArgsUserExplicit(args []string) bool { return arguments.SSHArgsUserExplicit(args) }

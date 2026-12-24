@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"sync"
 
+	"github.com/chuccp/win-sshpass/internal/connect"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/net/websocket"
 )
@@ -54,6 +55,9 @@ func (c *sshpassWebClient) OpenTerminal(output io.Writer, columns, rows int) (we
 	}
 	session.Stdout = output
 	session.Stderr = output
+	if c.client.Config().AgentForward {
+		connect.RequestAgentForwarding(session)
+	}
 	if err := session.Shell(); err != nil {
 		stdin.Close()
 		session.Close()
@@ -120,6 +124,8 @@ func (a *webApp) handleTerminal(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not connected", http.StatusUnauthorized)
 		return
 	}
+	release := a.beginSessionOperation(session)
+	defer release()
 	provider, ok := session.client.(webTerminalProvider)
 	if !ok {
 		http.Error(w, "interactive terminal is unavailable for this connection", http.StatusNotImplemented)

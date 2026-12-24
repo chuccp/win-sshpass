@@ -313,6 +313,40 @@ func TestOutputWriterHandledFlagResets(t *testing.T) {
 	}
 }
 
+func TestOutputWriterRequiresLocallyTypedCommandWhenMirrored(t *testing.T) {
+	monitor := &Monitor{mirrored: true}
+	var out bytes.Buffer
+	writer := &outputWriter{monitor: monitor, out: &out}
+	called := false
+	monitor.onSZ = func(remote, local string) { called = true }
+	monitor.onRZ = func(local string) { called = true }
+
+	// A remote process can print a perfectly shell-looking error; without a
+	// genuinely typed local command this must not trigger any local transfer.
+	writer.Write([]byte("[user@host ~]$ rz /tmp/local-secret\r\n-bash: rz: command not found\r\n"))
+	writer.Write([]byte("[user@host ~]$ sz report.txt /tmp/new-local-file\r\n-bash: sz: command not found\r\n"))
+	if called {
+		t.Fatal("forged remote output triggered a local file transfer")
+	}
+}
+
+func TestOutputWriterConsumesMarkerAndCapturedCommand(t *testing.T) {
+	monitor := &Monitor{mirrored: true}
+	monitor.captureInput([]byte("sz report.pdf\r"))
+	var out bytes.Buffer
+	writer := &outputWriter{monitor: monitor, out: &out}
+	calls := 0
+	monitor.onSZ = func(remote, local string) { calls++ }
+	writer.Write([]byte("sz report.pdf\r\n-bash: sz: command not found\r\n"))
+	if calls != 1 {
+		t.Fatalf("first command triggered %d times, want 1", calls)
+	}
+	writer.Write([]byte("[user@host ~]$ "))
+	if calls != 1 {
+		t.Fatalf("stale marker/captured command triggered a second time: %d", calls)
+	}
+}
+
 func TestOutputWriterLargeOutputDoesNotPanic(t *testing.T) {
 	// Writing a large chunk (> 4096 rolling buffer) should not panic.
 	monitor := &Monitor{}

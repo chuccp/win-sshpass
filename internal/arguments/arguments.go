@@ -86,7 +86,15 @@ func ParseSSHArgs(args []string) (*cfgpkg.Config, string) {
 // ParseSSHArgsStrict is the checked variant of ParseSSHArgs used by the CLI.
 // It rejects unsupported options instead of treating their operands as a host.
 func ParseSSHArgsStrict(args []string) (*cfgpkg.Config, string, error) {
-	config, command, _, err := parseSSHArgs(args)
+	config, command, _, err := parseSSHArgsMode(args, true)
+	return config, command, err
+}
+
+// ParseSSHArgsWithConfiguredHost parses options and a command for an already
+// configured host. A bare word is a command here, not a host replacement;
+// an explicit user@host token is still accepted as a destination override.
+func ParseSSHArgsWithConfiguredHost(args []string) (*cfgpkg.Config, string, error) {
+	config, command, _, err := parseSSHArgsMode(args, false)
 	return config, command, err
 }
 
@@ -99,6 +107,10 @@ func SSHArgsUserExplicit(args []string) bool {
 }
 
 func parseSSHArgs(args []string) (*cfgpkg.Config, string, bool, error) {
+	return parseSSHArgsMode(args, true)
+}
+
+func parseSSHArgsMode(args []string, allowBareHost bool) (*cfgpkg.Config, string, bool, error) {
 	config := cfgpkg.NewConfig()
 	config.Port = "" // clear default; only set if -p is explicitly used
 	var command string
@@ -161,8 +173,11 @@ func parseSSHArgs(args []string) (*cfgpkg.Config, string, bool, error) {
 				userExplicit = true
 				i += consumed
 			case "-o":
-				_, consumed, err := sshOptionValue(args, i, attached, name)
+				value, consumed, err := sshOptionValue(args, i, attached, name)
 				if err != nil {
+					return config, "", userExplicit, err
+				}
+				if err := applySSHOptionValue(config, value, &userExplicit); err != nil {
 					return config, "", userExplicit, err
 				}
 				i += consumed
@@ -195,7 +210,11 @@ func parseSSHArgs(args []string) (*cfgpkg.Config, string, bool, error) {
 		// is taken as the host and resolved by the OS. Tokens containing
 		// whitespace are left alone — they are far more likely to be a command
 		// than a host name.
-		if (optionsDone || !strings.HasPrefix(arg, "-")) && !strings.ContainsAny(arg, " \t") {
+		if optionsDone || !strings.HasPrefix(arg, "-") {
+			if !allowBareHost || strings.ContainsAny(arg, " \t") {
+				command = JoinArgs(args[i:])
+				break
+			}
 			config.Host = arg
 			i++
 			continue
@@ -211,6 +230,47 @@ func parseSSHArgs(args []string) (*cfgpkg.Config, string, bool, error) {
 	}
 
 	return config, command, userExplicit, nil
+}
+
+func applySSHOptionValue(config *cfgpkg.Config, option string, userExplicit *bool) error {
+	name, value, ok := strings.Cut(option, "=")
+	if !ok {
+		return fmt.Errorf("unsupported ssh option -o %q (expected Name=Value)", option)
+	}
+	name = strings.ToLower(strings.TrimSpace(name))
+	value = strings.TrimSpace(value)
+	switch name {
+	case "stricthostkeychecking":
+		switch strings.ToLower(value) {
+		case "yes":
+			config.StrictHostKey = true
+			config.StrictHostKeySet = true
+		case "no", "off":
+			config.StrictHostKey = false
+			config.StrictHostKeySet = true
+		default:
+			return fmt.Errorf("unsupported StrictHostKeyChecking value %q", value)
+		}
+	case "port":
+		if value == "" {
+			return fmt.Errorf("ssh -o Port requires a value")
+		}
+		config.Port = value
+	case "user":
+		if value == "" {
+			return fmt.Errorf("ssh -o User requires a value")
+		}
+		config.User = value
+		*userExplicit = true
+	case "identityfile":
+		if value == "" {
+			return fmt.Errorf("ssh -o IdentityFile requires a value")
+		}
+		config.KeyPath = value
+	default:
+		return fmt.Errorf("unsupported ssh -o option %q", name)
+	}
+	return nil
 }
 
 func sshOptionName(arg string) (name, attached string) {
