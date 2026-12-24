@@ -77,6 +77,11 @@ type mcpTransferStatus struct {
 	FinishedAt       *time.Time `json:"finished_at,omitempty"`
 }
 
+type mcpTransferList struct {
+	Transfers []mcpTransferStatus `json:"transfers"`
+	Count     int                 `json:"count"`
+}
+
 // mcpTransferJob holds one background upload or download. Its immutable path
 // fields are set before the worker starts; mutable progress/state is guarded by
 // mu and exposed only through snapshot values.
@@ -270,11 +275,53 @@ func (a *webApp) mcpTransferStatus(session *webSession, rawArgs json.RawMessage)
 	return mcpTransferToolResult(job)
 }
 
+func (a *webApp) mcpTransferList(session *webSession, rawArgs json.RawMessage) mcpToolResult {
+	var args struct {
+		Status string `json:"status"`
+	}
+	if trimmed := strings.TrimSpace(string(rawArgs)); trimmed != "" && trimmed != "null" {
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return mcpToolError("invalid arguments: " + err.Error())
+		}
+	}
+	args.Status = strings.ToLower(strings.TrimSpace(args.Status))
+	switch args.Status {
+	case "", transferRunning, transferCompleted, transferFailed:
+	default:
+		return mcpToolError("status must be one of: running, completed, failed")
+	}
+
+	transfers := session.listTransferStatuses(args.Status)
+	result := mcpTransferList{Transfers: transfers, Count: len(transfers)}
+	data, _ := json.MarshalIndent(result, "", "  ")
+	return mcpToolResult{
+		Content:           []mcpContent{{Type: "text", Text: string(data)}},
+		StructuredContent: result,
+	}
+}
+
+func (s *webSession) listTransferStatuses(statusFilter string) []mcpTransferStatus {
+	s.jobsMu.Lock()
+	order := append([]*mcpTransferJob(nil), s.transferOrder...)
+	s.jobsMu.Unlock()
+	transfers := make([]mcpTransferStatus, 0, len(order))
+	for i := len(order) - 1; i >= 0; i-- {
+		status := order[i].snapshot()
+		if statusFilter == "" || status.Status == statusFilter {
+			transfers = append(transfers, status)
+		}
+	}
+	return transfers
+}
+
 func (s *webSession) addTransferJob(job *mcpTransferJob) {
 	s.jobsMu.Lock()
 	defer s.jobsMu.Unlock()
 	if s.transferJobs == nil {
 		s.transferJobs = make(map[string]*mcpTransferJob)
+	}
+	if s.transferJobs[job.id] == nil {
+		s.transferOrder = append(s.transferOrder, job)
 	}
 	s.transferJobs[job.id] = job
 }

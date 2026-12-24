@@ -128,6 +128,17 @@ var mcpTools = []mcpTool{
 		}, []string{"job_id"}),
 	},
 	{
+		Name:        "sftp_transfer_list",
+		Description: "List asynchronous upload/download jobs in the current MCP session, newest first, including status and progress. Optionally filter by status.",
+		InputSchema: objectSchema(map[string]any{
+			"status": map[string]any{
+				"type":        "string",
+				"enum":        []string{transferRunning, transferCompleted, transferFailed},
+				"description": "Optional status filter",
+			},
+		}, nil),
+	},
+	{
 		Name:        "sftp_mkdir",
 		Description: "Create a remote directory, including missing parents.",
 		InputSchema: objectSchema(map[string]any{
@@ -464,6 +475,8 @@ func (a *webApp) callMCPTool(session *webSession, name string, rawArgs json.RawM
 		return a.startMCPTransfer(session, transferDirectionDownload, rawArgs)
 	case "sftp_transfer_status":
 		return a.mcpTransferStatus(session, rawArgs)
+	case "sftp_transfer_list":
+		return a.mcpTransferList(session, rawArgs)
 	case "sftp_mkdir":
 		var args struct {
 			Path string `json:"path"`
