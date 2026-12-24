@@ -213,8 +213,47 @@ func TestMCPDeleteSession(t *testing.T) {
 	listRequest.Header.Set(mcpSessionHeader, sessionID)
 	listResponse := httptest.NewRecorder()
 	app.Handler().ServeHTTP(listResponse, listRequest)
+	if listResponse.Code != http.StatusNotFound {
+		t.Errorf("tools/list after delete HTTP status = %d, want 404", listResponse.Code)
+	}
 	result := decodeMCPResponse(t, listResponse)
 	if result.Error == nil || result.Error.Code != -32003 {
 		t.Errorf("tools/list after delete = %+v", result)
+	}
+}
+
+func TestMCPJSONRPCBatch(t *testing.T) {
+	client := &fakeFileClient{fakeWebExecutor: &fakeWebExecutor{}, files: &fakeWebFileSystem{cwd: "/"}}
+	app, _ := newWebTestApp(t, client, nil)
+	app.auto = &sshpass.Config{Host: "example.com", User: "root", Port: "22", Password: "secret", PasswordSet: true}
+
+	body := `[{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}},{"jsonrpc":"2.0","id":2,"method":"tools/list"},{"jsonrpc":"2.0","method":"notifications/initialized"}]`
+	request := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	app.Handler().ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("batch status = %d, body = %s", response.Code, response.Body.String())
+	}
+	if response.Header().Get(mcpSessionHeader) == "" {
+		t.Fatal("batch initialize did not return a session header")
+	}
+	var responses []mcpResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &responses); err != nil {
+		t.Fatalf("invalid batch response %q: %v", response.Body.String(), err)
+	}
+	if len(responses) != 2 {
+		t.Fatalf("batch responses = %d, want 2 (notification excluded)", len(responses))
+	}
+	for _, item := range responses {
+		if item.Error != nil {
+			t.Fatalf("batch item error: %+v", item.Error)
+		}
+	}
+	if !strings.Contains(response.Body.String(), "tools/list") {
+		// tools/list response contains the tool names, not the method name.
+		if !strings.Contains(response.Body.String(), "ssh_exec") {
+			t.Fatalf("batch tools/list response missing tools: %s", response.Body.String())
+		}
 	}
 }

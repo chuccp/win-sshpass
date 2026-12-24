@@ -43,21 +43,32 @@ func RunCommand(client *ssh.Client, command string, opts CommandOptions) error {
 
 // Capture executes a command with empty stdin and captures its output.
 func Capture(client *ssh.Client, command string, agentForwarded bool) (stdout, stderr string, exitCode int, err error) {
+	stdout, stderr, exitCode, err, _, _ = CaptureLimit(client, command, agentForwarded, 0)
+	return
+}
+
+// CaptureLimit is Capture with a per-stream retention limit. Output beyond
+// maxBytes is drained and counted but not stored; the two trailing booleans
+// report whether stdout/stderr were truncated. maxBytes <= 0 means unlimited.
+func CaptureLimit(client *ssh.Client, command string, agentForwarded bool, maxBytes int64) (stdout, stderr string, exitCode int, err error, stdoutTruncated, stderrTruncated bool) {
 	session, err := client.NewSession()
 	if err != nil {
-		return "", "", -1, fmt.Errorf("failed to create session: %w", err)
+		return "", "", -1, fmt.Errorf("failed to create session: %w", err), false, false
 	}
 	defer session.Close()
 
-	var outBuf, errBuf bytes.Buffer
-	session.Stdout = &outBuf
-	session.Stderr = &errBuf
+	outBuf := &cappedBuffer{limit: maxBytes}
+	errBuf := &cappedBuffer{limit: maxBytes}
+	session.Stdout = outBuf
+	session.Stderr = errBuf
 	if agentForwarded {
 		connect.RequestAgentForwarding(session)
 	}
 	runErr := session.Run(command)
 	stdout = outBuf.String()
 	stderr = errBuf.String()
+	stdoutTruncated = outBuf.truncated()
+	stderrTruncated = errBuf.truncated()
 
 	if runErr != nil {
 		if code, ok := ExitCodeFromError(runErr); ok {
@@ -68,6 +79,35 @@ func Capture(client *ssh.Client, command string, agentForwarded bool) (stdout, s
 		}
 	}
 	return
+}
+
+type cappedBuffer struct {
+	buf   bytes.Buffer
+	limit int64
+	total int64
+}
+
+func (b *cappedBuffer) String() string { return b.buf.String() }
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	original := len(p)
+	b.total += int64(original)
+	if b.limit <= 0 {
+		_, _ = b.buf.Write(p)
+		return original, nil
+	}
+	if remaining := b.limit - int64(b.buf.Len()); remaining > 0 {
+		if int64(len(p)) > remaining {
+			p = p[:remaining]
+		}
+		_, _ = b.buf.Write(p)
+	}
+	// Always report the full write so ssh's copy loop keeps draining output.
+	return original, nil
+}
+
+func (b *cappedBuffer) truncated() bool {
+	return b.limit > 0 && b.total > int64(b.buf.Len())
 }
 
 // ShellOptions contains the streams for an interactive shell.

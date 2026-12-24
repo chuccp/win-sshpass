@@ -161,10 +161,19 @@ func webRequest(method, path string, body any, cookie *http.Cookie) *http.Reques
 	if body != nil {
 		request.Header.Set("Content-Type", "application/json")
 	}
-	if cookie != nil {
+	addWebSession(request, cookie)
+	return request
+}
+
+func addWebSession(request *http.Request, cookie *http.Cookie) {
+	if cookie == nil {
+		return
+	}
+	if cookie.Name == webSessionHeader {
+		request.Header.Set(webSessionHeader, cookie.Value)
+	} else {
 		request.AddCookie(cookie)
 	}
-	return request
 }
 
 func connectWebTest(t *testing.T, app *webApp) *http.Cookie {
@@ -186,11 +195,16 @@ func connectWebTest(t *testing.T, app *webApp) *http.Cookie {
 	if response.Code != http.StatusOK {
 		t.Fatalf("connect status = %d, body = %s", response.Code, response.Body.String())
 	}
-	cookies := response.Result().Cookies()
-	if len(cookies) != 1 {
-		t.Fatalf("connect cookies = %v, want one session cookie", cookies)
+	token := response.Header().Get(webSessionHeader)
+	if token == "" {
+		t.Fatalf("connect response missing %s header", webSessionHeader)
 	}
-	return cookies[0]
+	for _, cookie := range response.Result().Cookies() {
+		if cookie.Name == webCookieName && cookie.MaxAge >= 0 {
+			t.Fatalf("connect response set a usable legacy cookie: %+v", cookie)
+		}
+	}
+	return &http.Cookie{Name: webSessionHeader, Value: token}
 }
 
 func TestWebIndexTemplate(t *testing.T) {
@@ -237,11 +251,8 @@ func TestWebConnectAndCookie(t *testing.T) {
 	app, connectedConfig := newWebTestApp(t, client, nil)
 	cookie := connectWebTest(t, app)
 
-	if cookie.Name != webCookieName || cookie.Value == "" {
+	if cookie.Name != webSessionHeader || cookie.Value == "" {
 		t.Errorf("cookie = %+v", cookie)
-	}
-	if !cookie.HttpOnly || cookie.SameSite != http.SameSiteStrictMode {
-		t.Errorf("cookie security flags = HttpOnly:%v SameSite:%v", cookie.HttpOnly, cookie.SameSite)
 	}
 	config := *connectedConfig
 	if config.Host != "example.com" || config.User != "alice" || config.Port != "2222" {
@@ -386,15 +397,15 @@ func TestWebAutoConnectStatus(t *testing.T) {
 	if *connectedConfig == nil || (*connectedConfig).Host != "auto.example" {
 		t.Errorf("auto config = %+v", *connectedConfig)
 	}
-	cookies := response.Result().Cookies()
-	if len(cookies) != 1 || cookies[0].Value == "" {
-		t.Fatalf("auto-connect cookies = %+v", cookies)
+	token := response.Header().Get(webSessionHeader)
+	if token == "" {
+		t.Fatal("auto-connect response missing session token header")
 	}
 
 	execResponse := httptest.NewRecorder()
 	app.Handler().ServeHTTP(execResponse, webRequest(http.MethodPost, "/api/exec", map[string]any{
 		"command": "whoami",
-	}, cookies[0]))
+	}, &http.Cookie{Name: webSessionHeader, Value: token}))
 	if execResponse.Code != http.StatusOK {
 		t.Fatalf("exec after auto-connect = %d, body = %s", execResponse.Code, execResponse.Body.String())
 	}
@@ -554,7 +565,7 @@ func TestWebFileUpload(t *testing.T) {
 	_ = writer.Close()
 	request := httptest.NewRequest(http.MethodPost, "/api/upload", &body)
 	request.Header.Set("Content-Type", writer.FormDataContentType())
-	request.AddCookie(cookie)
+	addWebSession(request, cookie)
 	response := httptest.NewRecorder()
 	app.Handler().ServeHTTP(response, request)
 	if response.Code != http.StatusOK {
@@ -584,7 +595,7 @@ func TestWebUploadFailureKeepsOriginalDestination(t *testing.T) {
 	_ = writer.Close()
 	request := httptest.NewRequest(http.MethodPost, "/api/upload", &body)
 	request.Header.Set("Content-Type", writer.FormDataContentType())
-	request.AddCookie(cookie)
+	addWebSession(request, cookie)
 	response := httptest.NewRecorder()
 	app.Handler().ServeHTTP(response, request)
 	if response.Code != http.StatusBadGateway {
@@ -617,7 +628,7 @@ func TestWebUploadRejectsTraversalFilename(t *testing.T) {
 	_ = writer.Close()
 	request := httptest.NewRequest(http.MethodPost, "/api/upload", &body)
 	request.Header.Set("Content-Type", writer.FormDataContentType())
-	request.AddCookie(cookie)
+	addWebSession(request, cookie)
 	response := httptest.NewRecorder()
 	app.Handler().ServeHTTP(response, request)
 	if response.Code != http.StatusBadRequest {

@@ -629,8 +629,30 @@ func Run() {
 		}
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, os.Interrupt)
-		<-sigCh
-		return
+		interrupted := make(chan struct{})
+		go func() {
+			<-sigCh
+			close(interrupted)
+		}()
+		waitCh := make(chan error, 1)
+		go func() { waitCh <- client.SSHClient().Wait() }()
+		select {
+		case <-interrupted:
+			return
+		case waitErr := <-waitCh:
+			select {
+			case <-interrupted:
+				return
+			default:
+			}
+			if client.TimedOut() {
+				fatalError("operation timed out")
+			}
+			if waitErr != nil {
+				fatalError("SSH connection closed: %v", waitErr)
+			}
+			fatalError("SSH connection closed")
+		}
 	}
 
 	// JSON mode: capture output and emit structured result

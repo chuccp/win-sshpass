@@ -114,12 +114,44 @@ func (f *Forwarder) handle(conn net.Conn) {
 
 	var upstream net.Conn
 	var err error
-	if f.direction == "local" {
-		// Local forward: dial the remote target through the SSH tunnel.
-		upstream, err = f.client.Dial("tcp", f.target)
-	} else {
-		// Remote forward: dial the local target directly.
-		upstream, err = net.Dial("tcp", f.target)
+	type dialResult struct {
+		conn net.Conn
+		err  error
+	}
+	dialCh := make(chan dialResult, 1)
+	go func() {
+		var conn net.Conn
+		var dialErr error
+		if f.direction == "local" {
+			// Local forward: dial the remote target through the SSH tunnel.
+			conn, dialErr = f.client.Dial("tcp", f.target)
+		} else {
+			// Remote forward: dial the local target directly.
+			conn, dialErr = net.Dial("tcp", f.target)
+		}
+		if conn != nil {
+			f.mu.Lock()
+			closed := f.closed
+			f.mu.Unlock()
+			if closed {
+				_ = conn.Close()
+				conn = nil
+			}
+		}
+		dialCh <- dialResult{conn: conn, err: dialErr}
+	}()
+	select {
+	case result := <-dialCh:
+		upstream, err = result.conn, result.err
+	case <-f.done:
+		// Wait/Close must not remain blocked on a dial that never returns.
+		go func() {
+			result := <-dialCh
+			if result.conn != nil {
+				_ = result.conn.Close()
+			}
+		}()
+		return
 	}
 	if err != nil {
 		return

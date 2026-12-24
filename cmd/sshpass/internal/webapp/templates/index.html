@@ -532,6 +532,7 @@
       let terminalObserver = null;
       let terminalDecoder = new TextDecoder();
       let currentPath = "";
+      let sessionToken = sessionStorage.getItem("win-sshpass-session") || "";
       let currentEntries = [];
       let selectedEntry = null;
       let paneDrag = null;
@@ -665,14 +666,24 @@
       restorePaneWidth();
 
       async function jsonRequest(route, body) {
-        const options = { method: body === undefined ? "GET" : "POST" };
+        const options = { method: body === undefined ? "GET" : "POST", headers: {} };
         if (body !== undefined) {
-          options.headers = { "Content-Type": "application/json" };
+          options.headers["Content-Type"] = "application/json";
           options.body = JSON.stringify(body);
         }
+        if (sessionToken) options.headers["X-Win-Sshpass-Session"] = sessionToken;
         const response = await fetch(route, options);
+        const issuedToken = response.headers.get("X-Win-Sshpass-Session");
+        if (issuedToken) {
+          sessionToken = issuedToken;
+          sessionStorage.setItem("win-sshpass-session", issuedToken);
+        }
         let data = {};
         try { data = await response.json(); } catch (_) {}
+        if (response.status === 401) {
+          sessionToken = "";
+          sessionStorage.removeItem("win-sshpass-session");
+        }
         if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
         return data;
       }
@@ -813,7 +824,8 @@
 
       function downloadEntry(entry) {
         if (!entry || entry.is_dir) return;
-        window.location.href = `/api/download?path=${encodeURIComponent(entry.path)}`;
+        const tokenParam = sessionToken ? `&token=${encodeURIComponent(sessionToken)}` : "";
+        window.location.href = `/api/download?path=${encodeURIComponent(entry.path)}${tokenParam}`;
       }
 
       function normalizeRelativePath(value) {
@@ -1062,7 +1074,8 @@
         setSessionMessage("");
 
         const scheme = location.protocol === "https:" ? "wss:" : "ws:";
-        terminalSocket = new WebSocket(`${scheme}//${location.host}/api/terminal`);
+        const tokenParam = sessionToken ? `?token=${encodeURIComponent(sessionToken)}` : "";
+        terminalSocket = new WebSocket(`${scheme}//${location.host}/api/terminal${tokenParam}`);
         terminalSocket.binaryType = "arraybuffer";
         terminalSocket.addEventListener("open", () => {
           setConnectionState(true, "Connected");

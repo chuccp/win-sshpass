@@ -13,6 +13,21 @@ type forwardingTestClient struct {
 	dial func(network, address string) (net.Conn, error)
 }
 
+type blockingDialClient struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (c *blockingDialClient) Dial(string, string) (net.Conn, error) {
+	close(c.started)
+	<-c.release
+	return nil, errors.New("released blocked dial")
+}
+
+func (*blockingDialClient) Listen(string, string) (net.Listener, error) {
+	return nil, fmt.Errorf("not implemented")
+}
+
 func (c forwardingTestClient) Dial(network, address string) (net.Conn, error) {
 	return c.dial(network, address)
 }
@@ -169,4 +184,44 @@ func TestForwarderCloseTerminatesActiveConnections(t *testing.T) {
 			t.Fatal("active client connection was not closed by Forwarder.Close")
 		}
 	}
+}
+
+func TestForwarderCloseDoesNotWaitForBlockedDial(t *testing.T) {
+	proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dialer := &blockingDialClient{started: make(chan struct{}), release: make(chan struct{})}
+	f := &Forwarder{
+		listener:  proxyLn,
+		client:    dialer,
+		target:    "blocked-target:22",
+		direction: "local",
+		done:      make(chan struct{}),
+	}
+	go f.acceptLoop()
+	clientConn, err := net.Dial("tcp", proxyLn.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientConn.Close()
+	select {
+	case <-dialer.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("forwarder handler did not begin dialing")
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	waitCh := make(chan error, 1)
+	go func() { waitCh <- f.Wait() }()
+	select {
+	case err := <-waitCh:
+		if err != nil {
+			t.Fatalf("Wait after Close = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Wait remained blocked on the handler's upstream dial")
+	}
+	close(dialer.release)
 }

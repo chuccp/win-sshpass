@@ -43,6 +43,22 @@ func (c *sshpassWebClient) ExecCapture(command string) (string, string, int, err
 	return c.client.ExecCapture(command)
 }
 
+func (c *sshpassWebClient) ExecCaptureLimit(command string, maxBytes int64) (string, string, int, error, bool, bool) {
+	return c.client.ExecCaptureLimit(command, maxBytes)
+}
+
+type limitedWebExecutor interface {
+	ExecCaptureLimit(command string, maxBytes int64) (stdout, stderr string, exitCode int, err error, stdoutTruncated, stderrTruncated bool)
+}
+
+func execCaptureBounded(client webExecutor, command string) (stdout, stderr string, exitCode int, err error, stdoutTruncated, stderrTruncated bool) {
+	if limited, ok := client.(limitedWebExecutor); ok {
+		return limited.ExecCaptureLimit(command, webSyncCaptureLimit)
+	}
+	stdout, stderr, exitCode, err = client.ExecCapture(command)
+	return stdout, stderr, exitCode, err, false, false
+}
+
 func (c *sshpassWebClient) Close() error {
 	return c.client.Close()
 }

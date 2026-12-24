@@ -1,10 +1,12 @@
 package webapp
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"path"
 	"sort"
@@ -176,6 +178,9 @@ func (a *webApp) handleMCP(w http.ResponseWriter, r *http.Request) {
 		webError(w, "cross-origin request rejected", http.StatusForbidden)
 		return
 	}
+	if a.tryHandleMCPBatch(w, r) {
+		return
+	}
 	var request mcpRequest
 	if err := decodeMCPJSON(w, r, &request); err != nil {
 		writeMCPResponse(w, nil, nil, &mcpError{Code: -32700, Message: err.Error()})
@@ -190,6 +195,19 @@ func (a *webApp) handleMCP(w http.ResponseWriter, r *http.Request) {
 	if len(request.ID) == 0 {
 		w.WriteHeader(http.StatusAccepted)
 		return
+	}
+	if id := strings.TrimSpace(r.Header.Get(mcpSessionHeader)); id != "" && request.Method != "initialize" {
+		if a.sessionByID(id) == nil {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(mcpResponse{
+				JSONRPC: "2.0",
+				ID:      request.ID,
+				Error:   &mcpError{Code: -32003, Message: "MCP SSH session not found"},
+			})
+			return
+		}
 	}
 
 	switch request.Method {
@@ -268,6 +286,102 @@ func (a *webApp) handleMCP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// tryHandleMCPBatch reads a JSON-RPC batch before the single-request decoder.
+// It restores r.Body for the normal single-request path.
+func (a *webApp) tryHandleMCPBatch(w http.ResponseWriter, r *http.Request) bool {
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		return false
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, mcpMaxRequestBytes)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeMCPResponse(w, nil, nil, &mcpError{Code: -32700, Message: "invalid JSON request: " + err.Error()})
+		return true
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		return false
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(trimmed, &items); err != nil {
+		writeMCPResponse(w, nil, nil, &mcpError{Code: -32700, Message: "invalid JSON batch: " + err.Error()})
+		return true
+	}
+	a.handleMCPBatch(w, r, items)
+	return true
+}
+
+type mcpBatchRecorder struct {
+	header http.Header
+	status int
+	body   bytes.Buffer
+}
+
+func (r *mcpBatchRecorder) Header() http.Header {
+	if r.header == nil {
+		r.header = make(http.Header)
+	}
+	return r.header
+}
+
+func (r *mcpBatchRecorder) WriteHeader(status int) {
+	if r.status == 0 {
+		r.status = status
+	}
+}
+
+func (r *mcpBatchRecorder) Write(p []byte) (int, error) {
+	if r.status == 0 {
+		r.status = http.StatusOK
+	}
+	return r.body.Write(p)
+}
+
+func (a *webApp) handleMCPBatch(w http.ResponseWriter, r *http.Request, items []json.RawMessage) {
+	if len(items) == 0 {
+		writeMCPResponse(w, nil, nil, &mcpError{Code: -32600, Message: "invalid empty JSON-RPC batch"})
+		return
+	}
+	var responses []json.RawMessage
+	sessionID := r.Header.Get(mcpSessionHeader)
+	for _, item := range items {
+		trimmed := bytes.TrimSpace(item)
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			responses = append(responses, json.RawMessage(`{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid JSON-RPC request"}}`))
+			continue
+		}
+		sub := r.Clone(r.Context())
+		sub.Body = io.NopCloser(bytes.NewReader(item))
+		sub.ContentLength = int64(len(item))
+		sub.Header = r.Header.Clone()
+		if sessionID != "" {
+			sub.Header.Set(mcpSessionHeader, sessionID)
+		}
+		rec := &mcpBatchRecorder{}
+		a.handleMCP(rec, sub)
+		if sid := rec.Header().Get(mcpSessionHeader); sid != "" {
+			sessionID = sid
+			w.Header().Set(mcpSessionHeader, sid)
+		}
+		if version := rec.Header().Get(mcpProtocolHeader); version != "" {
+			w.Header().Set(mcpProtocolHeader, version)
+		}
+		if rec.body.Len() > 0 {
+			responses = append(responses, json.RawMessage(bytes.TrimSpace(rec.body.Bytes())))
+		}
+	}
+	if len(responses) == 0 {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(responses)
+}
+
 func (a *webApp) handleMCPDelete(w http.ResponseWriter, r *http.Request) {
 	if !sameOrigin(r) {
 		webError(w, "cross-origin request rejected", http.StatusForbidden)
@@ -275,7 +389,7 @@ func (a *webApp) handleMCPDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	id := strings.TrimSpace(r.Header.Get(mcpSessionHeader))
 	if id == "" {
-		id = webSessionCookie(r)
+		id = webSessionToken(r)
 	}
 	if id == "" {
 		webError(w, "MCP session id is required", http.StatusBadRequest)
@@ -331,18 +445,23 @@ func (a *webApp) callMCPTool(session *webSession, name string, rawArgs json.RawM
 			return mcpToolError("command is required")
 		}
 		session.mu.Lock()
-		stdout, stderr, exitCode, err := session.client.ExecCapture(args.Command)
+		stdout, stderr, exitCode, err, stdoutTruncated, stderrTruncated := execCaptureBounded(session.client, args.Command)
 		session.mu.Unlock()
 		if err != nil {
 			return mcpToolError("command failed: " + err.Error())
 		}
 		text := fmt.Sprintf("exit_code: %d\nstdout:\n%s\nstderr:\n%s", exitCode, stdout, stderr)
+		if stdoutTruncated || stderrTruncated {
+			text += "\n[output truncated]\n"
+		}
 		return mcpToolResult{
 			Content: []mcpContent{{Type: "text", Text: text}},
 			StructuredContent: map[string]any{
-				"exit_code": exitCode,
-				"stdout":    stdout,
-				"stderr":    stderr,
+				"exit_code":        exitCode,
+				"stdout":           stdout,
+				"stderr":           stderr,
+				"stdout_truncated": stdoutTruncated,
+				"stderr_truncated": stderrTruncated,
 			},
 			IsError: exitCode != 0,
 		}

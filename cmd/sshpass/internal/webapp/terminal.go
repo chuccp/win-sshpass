@@ -131,7 +131,7 @@ func (a *webApp) handleTerminal(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "interactive terminal is unavailable for this connection", http.StatusNotImplemented)
 		return
 	}
-	sessionID := webSessionCookie(r)
+	sessionID := webSessionToken(r)
 	if sessionID != "" {
 		done := make(chan struct{})
 		go a.keepSessionAlive(sessionID, done)

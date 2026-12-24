@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -85,17 +86,16 @@ func TestWebTerminalWebSocket(t *testing.T) {
 	app.Handler().ServeHTTP(connectResponse, webRequest(http.MethodPost, "/api/connect", map[string]any{
 		"host": "example.com",
 	}, nil))
-	cookies := connectResponse.Result().Cookies()
-	if len(cookies) != 1 {
-		t.Fatalf("connect cookies = %v", cookies)
+	token := connectResponse.Header().Get(webSessionHeader)
+	if token == "" {
+		t.Fatal("connect response missing session token header")
 	}
 
-	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/api/terminal"
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/api/terminal?token=" + url.QueryEscape(token)
 	config, err := websocket.NewConfig(wsURL, server.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	config.Header.Set("Cookie", cookies[0].String())
 	conn, err := websocket.DialConfig(config)
 	if err != nil {
 		t.Fatalf("websocket dial: %v", err)

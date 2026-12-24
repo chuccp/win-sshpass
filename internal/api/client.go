@@ -176,6 +176,15 @@ func (c *Client) ExecCapture(cmd string) (stdout, stderr string, exitCode int, e
 	return session.Capture(c.sshClient, cmd, c.agentConn != nil)
 }
 
+// ExecCaptureLimit is ExecCapture with a per-stream memory cap. The trailing
+// booleans report whether stdout/stderr exceeded maxBytes.
+func (c *Client) ExecCaptureLimit(cmd string, maxBytes int64) (stdout, stderr string, exitCode int, err error, stdoutTruncated, stderrTruncated bool) {
+	if c.config.Background {
+		cmd = session.BackgroundCommand(cmd)
+	}
+	return session.CaptureLimit(c.sshClient, cmd, c.agentConn != nil, maxBytes)
+}
+
 // Shell starts an interactive remote shell with PTY and terminal-resize
 // support. When stdin is a terminal, rz/sz commands not installed on the
 // server fall back to SFTP-based transfer via the configured FileSelector.

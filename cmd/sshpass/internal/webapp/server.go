@@ -24,11 +24,13 @@ import (
 
 const (
 	webCookieName       = "win_sshpass_web"
+	webSessionHeader    = "X-Win-Sshpass-Session"
 	webSessionTTL       = 30 * time.Minute
 	webSessionCookieAge = 12 * time.Hour
 	webMaxRequestBytes  = 1 << 20
 	mcpMaxRequestBytes  = 32 << 20
 	webMaxUploadBytes   = 1 << 30
+	webSyncCaptureLimit = 1 << 20
 )
 
 type webExecutor interface {
@@ -79,9 +81,11 @@ type webApp struct {
 	restrictHosts bool
 	allowedHosts  map[string]struct{}
 
-	sessionsMu sync.Mutex
-	sessions   map[string]*webSession
-	createMu   sync.Mutex
+	sessionsMu    sync.Mutex
+	sessions      map[string]*webSession
+	createMu      sync.Mutex
+	autoMu        sync.Mutex
+	autoSessionID string
 }
 
 func newWebApp(dial webDialFunc) *webApp {
@@ -244,7 +248,7 @@ func (a *webApp) writeStatus(w http.ResponseWriter, r *http.Request, allowAutoCo
 	session := a.sessionFromRequest(r)
 	if session == nil && allowAutoConnect && a.auto != nil {
 		var err error
-		session, err = a.createSession(w, r, a.auto)
+		session, err = a.ensureAutoSession(w, r)
 		if err != nil {
 			writeWebJSON(w, http.StatusOK, map[string]any{
 				"connected": false,
@@ -264,6 +268,34 @@ func (a *webApp) writeStatus(w http.ResponseWriter, r *http.Request, allowAutoCo
 	})
 }
 
+// ensureAutoSession serializes no-token auto-connect requests and reuses the
+// current auto-created session. This avoids leaving an orphan session for
+// every concurrent first-page load whose requests have no token yet.
+func (a *webApp) ensureAutoSession(w http.ResponseWriter, r *http.Request) (*webSession, error) {
+	a.autoMu.Lock()
+	defer a.autoMu.Unlock()
+
+	a.sessionsMu.Lock()
+	id := a.autoSessionID
+	a.sessionsMu.Unlock()
+	if id != "" {
+		if session := a.sessionByID(id); session != nil {
+			w.Header().Set(webSessionHeader, id)
+			return session, nil
+		}
+	}
+	session, err := a.createSession(w, r, a.auto)
+	if err != nil {
+		return nil, err
+	}
+	if newID := w.Header().Get(webSessionHeader); newID != "" {
+		a.sessionsMu.Lock()
+		a.autoSessionID = newID
+		a.sessionsMu.Unlock()
+	}
+	return session, nil
+}
+
 func (a *webApp) createSession(w http.ResponseWriter, r *http.Request, config *sshpass.Config) (*webSession, error) {
 	// Serialize session replacement. Concurrent connects can all carry the
 	// same old cookie; without this lock each could insert a new session and
@@ -274,7 +306,7 @@ func (a *webApp) createSession(w http.ResponseWriter, r *http.Request, config *s
 	if err != nil {
 		return nil, err
 	}
-	oldID := webSessionCookie(r)
+	oldID := webSessionToken(r)
 	session.parentID = oldID
 	var stale []*webSession
 	a.sessionsMu.Lock()
@@ -295,11 +327,16 @@ func (a *webApp) createSession(w http.ResponseWriter, r *http.Request, config *s
 	for _, old := range stale {
 		old.client.Close()
 	}
+	// Session tokens are returned in a response header and kept in
+	// sessionStorage by the UI. Cookies are shared by all ports on a host, so
+	// using one here would expose the session to unrelated localhost services.
+	w.Header().Set(webSessionHeader, sessionID)
+	// Remove a legacy cookie left by an older build.
 	http.SetCookie(w, &http.Cookie{
 		Name:     webCookieName,
-		Value:    sessionID,
+		Value:    "",
 		Path:     "/",
-		MaxAge:   int(webSessionCookieAge.Seconds()),
+		MaxAge:   -1,
 		HttpOnly: true,
 		Secure:   r.TLS != nil,
 		SameSite: http.SameSiteStrictMode,
@@ -474,10 +511,10 @@ func (a *webApp) handleExec(w http.ResponseWriter, r *http.Request) {
 	defer release()
 
 	session.mu.Lock()
-	stdout, stderr, exitCode, execErr := session.client.ExecCapture(request.Command)
+	stdout, stderr, exitCode, execErr, stdoutTruncated, stderrTruncated := execCaptureBounded(session.client, request.Command)
 	session.mu.Unlock()
 	if execErr != nil {
-		if id := webSessionCookie(r); id != "" {
+		if id := webSessionToken(r); id != "" {
 			if removed := a.removeSession(id); removed != nil {
 				removed.client.Close()
 			}
@@ -486,10 +523,12 @@ func (a *webApp) handleExec(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeWebJSON(w, http.StatusOK, map[string]any{
-		"ok":        true,
-		"stdout":    stdout,
-		"stderr":    stderr,
-		"exit_code": exitCode,
+		"ok":               true,
+		"stdout":           stdout,
+		"stderr":           stderr,
+		"exit_code":        exitCode,
+		"stdout_truncated": stdoutTruncated,
+		"stderr_truncated": stderrTruncated,
 	})
 }
 
@@ -498,7 +537,7 @@ func (a *webApp) handleDisconnect(w http.ResponseWriter, r *http.Request) {
 		webError(w, "cross-origin request rejected", http.StatusForbidden)
 		return
 	}
-	if id := webSessionCookie(r); id != "" {
+	if id := webSessionToken(r); id != "" {
 		if session := a.removeSession(id); session != nil {
 			session.client.Close()
 		}
@@ -516,7 +555,7 @@ func (a *webApp) handleDisconnect(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *webApp) sessionFromRequest(r *http.Request) *webSession {
-	return a.sessionByID(webSessionCookie(r))
+	return a.sessionByID(webSessionToken(r))
 }
 
 func (a *webApp) removeSession(id string) *webSession {
@@ -537,7 +576,20 @@ func (a *webApp) closeSessions() {
 	}
 }
 
-func webSessionCookie(r *http.Request) string {
+func webSessionToken(r *http.Request) string {
+	if auth := strings.TrimSpace(r.Header.Get("Authorization")); len(auth) >= 7 && strings.EqualFold(auth[:7], "Bearer ") {
+		if token := strings.TrimSpace(auth[7:]); token != "" {
+			return token
+		}
+	}
+	if token := strings.TrimSpace(r.Header.Get(webSessionHeader)); token != "" {
+		return token
+	}
+	if token := strings.TrimSpace(r.URL.Query().Get("token")); token != "" {
+		return token
+	}
+	// Legacy cookie auth remains accepted so an already-open page keeps
+	// working during an upgrade, but new sessions never set a cookie.
 	cookie, err := r.Cookie(webCookieName)
 	if err != nil {
 		return ""
