@@ -286,3 +286,43 @@ func TestMCPAsyncCommandFailures(t *testing.T) {
 		}
 	})
 }
+
+func TestMCPAsyncCommandOutputIsBounded(t *testing.T) {
+	handle := newFakeMCPAsyncCommand()
+	var stdout, stderr io.Writer
+	client := &fakeMCPCommandClient{
+		fakeWebExecutor: &fakeWebExecutor{},
+		startFn: func(_ string, out, errOut io.Writer) (webCommand, error) {
+			stdout, stderr = out, errOut
+			return handle, nil
+		},
+	}
+	app, _ := newWebTestApp(t, client, nil)
+	app.auto = &sshpass.Config{Host: "example.com"}
+	sessionID := initMCPTransferSession(t, app)
+	start := callMCPCommandToolForTest(t, app, sessionID, "ssh_exec_async", map[string]any{"command": "noisy-command"})
+	if start.IsError || !start.HasState {
+		t.Fatalf("ssh_exec_async result = %+v", start)
+	}
+
+	outPayload := strings.Repeat("o", mcpCommandOutputLimit+321)
+	errPayload := strings.Repeat("e", mcpCommandOutputLimit+456)
+	if n, err := stdout.Write([]byte(outPayload)); err != nil || n != len(outPayload) {
+		t.Fatalf("stdout Write = %d, %v; want %d, nil", n, err, len(outPayload))
+	}
+	if n, err := stderr.Write([]byte(errPayload)); err != nil || n != len(errPayload) {
+		t.Fatalf("stderr Write = %d, %v; want %d, nil", n, err, len(errPayload))
+	}
+	handle.finish(nil)
+	final := waitForCommandStatus(t, app, sessionID, start.State.JobID, commandCompleted)
+	if len(final.Stdout) != mcpCommandOutputLimit || final.Stdout != outPayload[:mcpCommandOutputLimit] {
+		t.Errorf("stdout length = %d, want capped prefix length %d", len(final.Stdout), mcpCommandOutputLimit)
+	}
+	if len(final.Stderr) != mcpCommandOutputLimit || final.Stderr != errPayload[:mcpCommandOutputLimit] {
+		t.Errorf("stderr length = %d, want capped prefix length %d", len(final.Stderr), mcpCommandOutputLimit)
+	}
+	if !final.StdoutTruncated || !final.StderrTruncated || final.StdoutBytes != int64(len(outPayload)) || final.StderrBytes != int64(len(errPayload)) {
+		t.Errorf("truncation metadata = stdout_bytes:%d stderr_bytes:%d stdout_truncated:%v stderr_truncated:%v",
+			final.StdoutBytes, final.StderrBytes, final.StdoutTruncated, final.StderrTruncated)
+	}
+}

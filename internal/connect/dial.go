@@ -191,7 +191,10 @@ func isAuthError(err error) bool {
 	}
 	s := err.Error()
 	return strings.Contains(s, "unable to authenticate") ||
-		strings.Contains(s, "no supported methods remain")
+		strings.Contains(s, "no supported methods remain") ||
+		strings.Contains(s, "unexpected message type 51 (expected 60)") ||
+		strings.Contains(s, "too many authentication failures") ||
+		strings.Contains(s, "authentication failed")
 }
 
 // getKnownHostsPath returns the known_hosts file path

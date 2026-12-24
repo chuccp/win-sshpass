@@ -38,7 +38,13 @@ type webExecutor interface {
 type webDialFunc func(*sshpass.Config) (webExecutor, error)
 
 func dialWebClient(config *sshpass.Config) (webExecutor, error) {
-	client, err := sshpass.NewClient(config)
+	// Web sessions are long-lived and shared by terminals, file operations and
+	// asynchronous jobs. Config.Timeout is an SDK-wide connection lifetime
+	// timer (it closes the underlying SSH client), not a per-request timeout,
+	// so never install it on a Web client.
+	webConfig := *config
+	webConfig.Timeout = 0
+	client, err := sshpass.NewClient(&webConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -63,6 +69,11 @@ type webApp struct {
 	dial      webDialFunc
 	now       func() time.Time
 	auto      *sshpass.Config
+	// restrictHosts is enabled when listening only on a loopback address.
+	// It rejects Host headers outside localhost/loopback, preventing DNS
+	// rebinding pages from satisfying sameOrigin with their own domain.
+	restrictHosts bool
+	allowedHosts  map[string]struct{}
 
 	sessionsMu sync.Mutex
 	sessions   map[string]*webSession
@@ -101,6 +112,10 @@ func (a *webApp) Handler() http.Handler {
 
 func (a *webApp) securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if a.restrictHosts && !isLoopbackHostHeader(r.Host) && !a.hostAllowedByConfig(r.Host) {
+			webError(w, "invalid Host header", http.StatusForbidden)
+			return
+		}
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -150,13 +165,19 @@ func (r webConnectRequest) config() (*sshpass.Config, error) {
 	config.ProxyURL = strings.TrimSpace(r.ProxyURL)
 	config.StrictHostKey = r.StrictHostKey
 	config.UseAgent = r.UseAgent
-	config.Timeout = max(r.Timeout, 0)
+	// Timeout is accepted for compatibility with older clients, but Web
+	// sessions are long-lived and must not use the SDK's connection-wide
+	// timeout. See dialWebClient.
+	config.Timeout = 0
 	config.ConnectTimeout = max(r.ConnectTimeout, 0)
 	config.Retries = max(r.Retries, 0)
 	config.Normalize()
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
+	// The Web server keeps the SSH connection open across many unrelated
+	// requests, so a connection-lifetime timeout is not safe here.
+	config.Timeout = 0
 	return config, nil
 }
 
@@ -406,6 +427,53 @@ func sameOrigin(r *http.Request) bool {
 	return parsed.Host == r.Host
 }
 
+// isLoopbackHostHeader reports whether a Host header names localhost or a
+// loopback IP literal. Ports are ignored; callers only invoke it when the
+// server itself is bound to a loopback address.
+func isLoopbackHostHeader(hostPort string) bool {
+	host := hostHeaderName(hostPort)
+	if host == "" {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func hostHeaderName(hostPort string) string {
+	host := strings.TrimSpace(hostPort)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	} else if strings.Contains(host, ":") {
+		return ""
+	}
+	return strings.TrimSuffix(strings.ToLower(host), ".")
+}
+
+func (a *webApp) hostAllowedByConfig(hostPort string) bool {
+	if len(a.allowedHosts) == 0 {
+		return false
+	}
+	_, ok := a.allowedHosts[hostHeaderName(hostPort)]
+	return ok
+}
+
+func normalizeAllowedHosts(hosts []string) map[string]struct{} {
+	allowed := make(map[string]struct{})
+	for _, raw := range hosts {
+		for _, entry := range strings.Split(raw, ",") {
+			if name := hostHeaderName(entry); name != "" {
+				allowed[name] = struct{}{}
+			}
+		}
+	}
+	return allowed
+}
+
 func decodeWebJSON(w http.ResponseWriter, r *http.Request, target any) error {
 	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mediaType != "application/json" {
@@ -457,13 +525,17 @@ func PrepareConfig(base, override *sshpass.Config, agentForward bool) (*sshpass.
 	return config, nil
 }
 
-func Run(address string, autoConfig *sshpass.Config) error {
+func Run(address string, autoConfig *sshpass.Config, extraAllowedHosts ...string) error {
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
 		return fmt.Errorf("cannot listen on %s: %w", address, err)
 	}
 	app := newWebApp(dialWebClient)
 	app.auto = autoConfig
+	app.allowedHosts = normalizeAllowedHosts(extraAllowedHosts)
+	if tcpAddr, ok := listener.Addr().(*net.TCPAddr); ok {
+		app.restrictHosts = tcpAddr.IP.IsLoopback()
+	}
 	defer app.closeSessions()
 
 	server := &http.Server{

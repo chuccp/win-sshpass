@@ -22,7 +22,9 @@ func TestApplyParsedSSHConfigPreservesConfigAndAppliesOverrides(t *testing.T) {
 		"ssh", "--bg", "-p", "2222", "-i", "/new/key", "root@target.example", "sleep 2",
 	})
 
-	applyParsedSSHConfig(config, parsed)
+	applyParsedSSHConfig(config, parsed, sshpass.SSHArgsUserExplicit([]string{
+		"ssh", "--bg", "-p", "2222", "-i", "/new/key", "root@target.example", "sleep 2",
+	}))
 
 	if config.Host != "target.example" {
 		t.Errorf("Host = %q, want target.example", config.Host)
@@ -48,8 +50,8 @@ func TestApplyParsedSSHConfigPreservesConfigAndAppliesOverrides(t *testing.T) {
 }
 
 func TestApplyParsedSSHConfigNilValues(t *testing.T) {
-	applyParsedSSHConfig(nil, &sshpass.Config{})
-	applyParsedSSHConfig(&sshpass.Config{}, nil)
+	applyParsedSSHConfig(nil, &sshpass.Config{}, false)
+	applyParsedSSHConfig(&sshpass.Config{}, nil, false)
 }
 
 func TestResolveConfigCommand(t *testing.T) {
@@ -74,6 +76,17 @@ func TestResolveConfigCommand(t *testing.T) {
 			t.Errorf("target overrides not applied: %+v", config)
 		}
 	})
+
+	t.Run("bare ssh host keeps configured user", func(t *testing.T) {
+		config := &sshpass.Config{Host: "configured.example", User: "deploy"}
+		command := resolveConfigCommand(config, []string{"ssh", "-p", "2222", "target.example", "whoami"})
+		if command != "whoami" {
+			t.Errorf("command = %q, want whoami", command)
+		}
+		if config.Host != "target.example" || config.User != "deploy" || config.Port != "2222" {
+			t.Errorf("bare-host overrides lost configured user/details: %+v", config)
+		}
+	})
 }
 
 func TestParseForwardSpec(t *testing.T) {
@@ -96,6 +109,20 @@ func TestParseForwardSpec(t *testing.T) {
 			wantListen: "0.0.0.0:8080",
 			wantTarget: "db.internal:3306",
 		},
+		{
+			name:       "IPv6 target",
+			spec:       "18085:[::1]:22",
+			wantListen: "127.0.0.1:18085",
+			wantTarget: "[::1]:22",
+		},
+		{
+			name:       "IPv6 bind and target",
+			spec:       "[::1]:18085:[::1]:22",
+			wantListen: "[::1]:18085",
+			wantTarget: "[::1]:22",
+		},
+		{name: "unclosed IPv6 bracket", spec: "[::1:18085:22", wantError: true},
+		{name: "stray closing bracket", spec: "18085:::1]:22", wantError: true},
 		{name: "too few fields", spec: "8080:db", wantError: true},
 		{name: "too many fields", spec: "a:b:c:d:e", wantError: true},
 		{name: "empty", spec: "", wantError: true},

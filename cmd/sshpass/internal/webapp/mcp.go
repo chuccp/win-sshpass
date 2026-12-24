@@ -18,6 +18,7 @@ const (
 	mcpProtocolHeader  = "MCP-Protocol-Version"
 	mcpProtocolVersion = "2025-03-26"
 	mcpReadLimit       = 1 << 20
+	mcpReadDefault     = 65536
 	mcpWriteLimit      = 16 << 20
 )
 
@@ -92,7 +93,7 @@ var mcpTools = []mcpTool{
 		Description: "Read a UTF-8 text file from the remote SFTP filesystem.",
 		InputSchema: objectSchema(map[string]any{
 			"path":      stringSchema("Remote file path"),
-			"max_bytes": map[string]any{"type": "integer", "minimum": 1, "maximum": mcpReadLimit, "default": 65536},
+			"max_bytes": map[string]any{"type": "integer", "minimum": 1, "maximum": mcpReadLimit, "default": mcpReadDefault},
 		}, []string{"path"}),
 	},
 	{
@@ -395,7 +396,9 @@ func (a *webApp) callMCPTool(session *webSession, name string, rawArgs json.RawM
 		if err := json.Unmarshal(rawArgs, &args); err != nil || strings.TrimSpace(args.Path) == "" {
 			return mcpToolError("path is required")
 		}
-		if args.MaxBytes <= 0 || args.MaxBytes > mcpReadLimit {
+		if args.MaxBytes <= 0 {
+			args.MaxBytes = mcpReadDefault
+		} else if args.MaxBytes > mcpReadLimit {
 			args.MaxBytes = mcpReadLimit
 		}
 		files, err := a.mcpFileSystem(session)
@@ -453,17 +456,29 @@ func (a *webApp) callMCPTool(session *webSession, name string, rawArgs json.RawM
 		if err := files.MkdirAll(path.Dir(remotePath)); err != nil {
 			return mcpToolError("cannot create parent directory: " + err.Error())
 		}
-		file, err := files.Create(remotePath)
+		tempPath, err := newUploadTempPath(path.Dir(remotePath))
 		if err != nil {
-			return mcpToolError("cannot create file: " + err.Error())
+			return mcpToolError("cannot prepare file write: " + err.Error())
+		}
+		file, err := files.Create(tempPath)
+		if err != nil {
+			return mcpToolError("cannot create temporary file: " + err.Error())
 		}
 		written, writeErr := file.Write(data)
-		closeErr := file.Close()
-		if writeErr != nil {
-			return mcpToolError("cannot write file: " + writeErr.Error())
+		if writeErr == nil && written != len(data) {
+			writeErr = io.ErrShortWrite
 		}
-		if closeErr != nil {
+		closeErr := file.Close()
+		if writeErr != nil || closeErr != nil {
+			_ = files.Remove(tempPath)
+			if writeErr != nil {
+				return mcpToolError("cannot write file: " + writeErr.Error())
+			}
 			return mcpToolError("cannot close file: " + closeErr.Error())
+		}
+		if err := files.ReplaceFile(tempPath, remotePath); err != nil {
+			_ = files.Remove(tempPath)
+			return mcpToolError("cannot finalize file write: " + err.Error())
 		}
 		return mcpToolResult{
 			Content:           []mcpContent{{Type: "text", Text: fmt.Sprintf("wrote %d bytes to %s", written, remotePath)}},

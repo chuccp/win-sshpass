@@ -261,10 +261,13 @@ func DeployPublicKey(client remoteExecutor, publicKey []byte) error {
 
 	// Install the key using a remote shell script. grep -qxF performs an exact
 	// full-line match so the key is only appended once.
-	script := fmt.Sprintf(`umask 077
+	script := fmt.Sprintf(`set -e
+umask 077
 mkdir -p "$HOME/.ssh"
 touch "$HOME/.ssh/authorized_keys"
-grep -qxF '%s' "$HOME/.ssh/authorized_keys" 2>/dev/null || echo '%s' >> "$HOME/.ssh/authorized_keys"
+grep -qxF '%s' "$HOME/.ssh/authorized_keys" 2>/dev/null || {
+  printf '\n%%s\n' '%s' >> "$HOME/.ssh/authorized_keys"
+}
 chmod 700 "$HOME/.ssh"
 chmod 600 "$HOME/.ssh/authorized_keys"
 `, pubKeyLine, pubKeyLine)

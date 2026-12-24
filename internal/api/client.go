@@ -43,6 +43,9 @@ type Client struct {
 	// interrupt-handler cleanup (nil unless WithSignalHandler is used)
 	stopSignal func()
 
+	forwardersMu sync.Mutex
+	forwarders   []*forward.Forwarder
+
 	// agent-forwarding connection (nil unless AgentForward is enabled)
 	agentConn io.Closer
 
@@ -157,7 +160,7 @@ func (c *Client) ExecCapture(cmd string) (stdout, stderr string, exitCode int, e
 	if c.config.Background {
 		cmd = session.BackgroundCommand(cmd)
 	}
-	return session.Capture(c.sshClient, cmd)
+	return session.Capture(c.sshClient, cmd, c.agentConn != nil)
 }
 
 // Shell starts an interactive remote shell with PTY and terminal-resize
@@ -214,12 +217,26 @@ func (c *Client) SFTPWithProgress(progress ProgressFunc) (*transfer.Client, erro
 
 // LocalForward creates a local port forward over this connection.
 func (c *Client) LocalForward(localAddr, remoteAddr string) (*forward.Forwarder, error) {
-	return forward.NewLocal(c.sshClient, localAddr, remoteAddr)
+	f, err := forward.NewLocal(c.sshClient, localAddr, remoteAddr)
+	if err != nil {
+		return nil, err
+	}
+	c.forwardersMu.Lock()
+	c.forwarders = append(c.forwarders, f)
+	c.forwardersMu.Unlock()
+	return f, nil
 }
 
 // RemoteForward creates a remote port forward over this connection.
 func (c *Client) RemoteForward(remoteAddr, localAddr string) (*forward.Forwarder, error) {
-	return forward.NewRemote(c.sshClient, remoteAddr, localAddr)
+	f, err := forward.NewRemote(c.sshClient, remoteAddr, localAddr)
+	if err != nil {
+		return nil, err
+	}
+	c.forwardersMu.Lock()
+	c.forwarders = append(c.forwarders, f)
+	c.forwardersMu.Unlock()
+	return f, nil
 }
 
 // RunSCP executes scp-compatible transfer arguments through this client.
@@ -242,6 +259,13 @@ func (c *Client) Close() error {
 		}
 		if c.stopTimer != nil {
 			c.stopTimer()
+		}
+		c.forwardersMu.Lock()
+		forwarders := append([]*forward.Forwarder(nil), c.forwarders...)
+		c.forwarders = nil
+		c.forwardersMu.Unlock()
+		for _, f := range forwarders {
+			_ = f.Close()
 		}
 		if c.sshClient != nil {
 			c.closeErr = c.sshClient.Close()

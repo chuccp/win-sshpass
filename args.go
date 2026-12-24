@@ -17,11 +17,20 @@ const (
 // ParseSSHArgs parses SSH command arguments.
 func ParseSSHArgs(args []string) (*Config, string) { return arguments.ParseSSHArgs(args) }
 
+// SSHArgsUserExplicit reports whether ssh-style args explicitly specify
+// user@host (rather than only a bare host).
+func SSHArgsUserExplicit(args []string) bool { return arguments.SSHArgsUserExplicit(args) }
+
 // ParseSCPArgs parses SCP command arguments.
 func ParseSCPArgs(args []string) (*Config, []string) { return arguments.ParseSCPArgs(args) }
 
 // ParseRsyncArgs parses rsync command arguments.
 func ParseRsyncArgs(args []string) (*Config, []string) { return arguments.ParseRsyncArgs(args) }
+
+// ParseRsyncArgsStrict parses rsync arguments and rejects unsupported options.
+func ParseRsyncArgsStrict(args []string) (*Config, []string, error) {
+	return arguments.ParseRsyncArgsStrict(args)
+}
 
 // DetectCommandType detects the leading command type.
 func DetectCommandType(args []string) CommandType { return arguments.DetectCommandType(args) }

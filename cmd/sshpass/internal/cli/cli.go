@@ -3,6 +3,7 @@ package cli
 import (
 	"flag"
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
 	"runtime"
@@ -25,31 +26,76 @@ func (f *repeatableFlag) Set(v string) error { *f = append(*f, v); return nil }
 //
 //	port:host:hostport            → 127.0.0.1:port, host:hostport
 //	bind:port:host:hostport       → bind:port, host:hostport
+//	IPv6 bind/targets use brackets, e.g. 8080:[::1]:22 or [::1]:8080:host:22.
 func parseForwardSpec(spec string) (listen, target string, err error) {
-	parts := strings.Split(spec, ":")
+	parts, err := splitForwardSpec(spec)
+	if err != nil {
+		return "", "", fmt.Errorf("invalid forward spec %q: %w", spec, err)
+	}
+	var bind, port, host, hostPort string
 	switch len(parts) {
 	case 3: // port:host:hostport
-		listen = "127.0.0.1:" + parts[0]
-		target = parts[1] + ":" + parts[2]
+		bind, port, host, hostPort = "127.0.0.1", parts[0], parts[1], parts[2]
 	case 4: // bind:port:host:hostport
-		listen = parts[0] + ":" + parts[1]
-		target = parts[2] + ":" + parts[3]
+		bind, port, host, hostPort = parts[0], parts[1], parts[2], parts[3]
 	default:
 		return "", "", fmt.Errorf("invalid forward spec %q (expected [bind:]port:host:hostport)", spec)
 	}
-	return listen, target, nil
+	bind = strings.TrimSuffix(strings.TrimPrefix(bind, "["), "]")
+	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	if bind == "" || port == "" || host == "" || hostPort == "" {
+		return "", "", fmt.Errorf("invalid forward spec %q (expected [bind:]port:host:hostport)", spec)
+	}
+	return net.JoinHostPort(bind, port), net.JoinHostPort(host, hostPort), nil
+}
+
+// splitForwardSpec splits on colons outside IPv6 square brackets.
+func splitForwardSpec(spec string) ([]string, error) {
+	var parts []string
+	var part strings.Builder
+	inBracket := false
+	for _, r := range spec {
+		switch r {
+		case '[':
+			if inBracket {
+				return nil, fmt.Errorf("nested '['")
+			}
+			inBracket = true
+			part.WriteRune(r)
+		case ']':
+			if !inBracket {
+				return nil, fmt.Errorf("unmatched ']'")
+			}
+			inBracket = false
+			part.WriteRune(r)
+		case ':':
+			if inBracket {
+				part.WriteRune(r)
+			} else {
+				parts = append(parts, part.String())
+				part.Reset()
+			}
+		default:
+			part.WriteRune(r)
+		}
+	}
+	if inBracket {
+		return nil, fmt.Errorf("unclosed '['")
+	}
+	parts = append(parts, part.String())
+	return parts, nil
 }
 
 // applyParsedSSHConfig applies values parsed after the ssh subcommand to a
 // config loaded from a file. Unlike Config.MergeFrom, this only copies fields
 // that ParseSSHArgs explicitly populated.
-func applyParsedSSHConfig(config, parsed *sshpass.Config) {
+func applyParsedSSHConfig(config, parsed *sshpass.Config, userExplicit bool) {
 	if config == nil || parsed == nil {
 		return
 	}
 	if parsed.Host != "" {
 		config.Host = parsed.Host
-		if parsed.User != "" {
+		if parsed.User != "" && userExplicit {
 			config.User = parsed.User
 		}
 	}
@@ -76,7 +122,7 @@ func resolveConfigCommand(config *sshpass.Config, args []string) string {
 		return sshpass.JoinArgs(args)
 	}
 	parsed, command := sshpass.ParseSSHArgs(args)
-	applyParsedSSHConfig(config, parsed)
+	applyParsedSSHConfig(config, parsed, sshpass.SSHArgsUserExplicit(args))
 	return command
 }
 
@@ -108,6 +154,8 @@ func Run() {
 	jsonFlag := flag.Bool("json", false, "output results as JSON (for AI agents and automation)")
 	webMode := flag.Bool("web", false, "start the local Web SSH console (requires -h or -f)")
 	webAddress := flag.String("web-addr", "127.0.0.1:6326", "Web console listen address")
+	var webAllowHosts repeatableFlag
+	flag.Var(&webAllowHosts, "web-allow-host", "additional Host header allowed for a loopback-bound Web console (repeatable; for reverse proxies)")
 	var localForwards, remoteForwards repeatableFlag
 	flag.Var(&localForwards, "L", "local port forward [bind:]port:host:hostport (e.g. -L 8080:db:3306)")
 	flag.Var(&remoteForwards, "R", "remote port forward [bind:]port:host:hostport (e.g. -R 9090:localhost:8080)")
@@ -219,7 +267,7 @@ func Run() {
 		if err != nil {
 			fatalError("invalid web connection settings: %v", err)
 		}
-		if err := webapp.Run(*webAddress, webConfig); err != nil {
+		if err := webapp.Run(*webAddress, webConfig, webAllowHosts...); err != nil {
 			fatalError("web server failed: %v", err)
 		}
 		return
@@ -323,7 +371,10 @@ func Run() {
 		if len(localForwards) > 0 || len(remoteForwards) > 0 {
 			fatalError("port forwarding (-L/-R) is not supported with rsync")
 		}
-		rsyncParsed, rsyncArgs := sshpass.ParseRsyncArgs(remainingArgs)
+		rsyncParsed, rsyncArgs, parseErr := sshpass.ParseRsyncArgsStrict(remainingArgs)
+		if parseErr != nil {
+			fatalError("invalid rsync arguments: %v", parseErr)
+		}
 		cfgConfig := sshpass.NewConfig()
 		cfgConfig.MergeConfig(config, rsyncParsed) // config file as src, rsync-parsed as override
 		cfgConfig.MergeConfig(nil, cliOverride)    // CLI as final override
@@ -636,6 +687,7 @@ func printUsage() {
 	fmt.Println("  -json              output results as JSON (for AI agents and automation)")
 	fmt.Println("  -web               start the local Web SSH console (requires -h or -f)")
 	fmt.Println("  -web-addr <addr>   Web console listen address (default: 127.0.0.1:6326)")
+	fmt.Println("  -web-allow-host <host>  extra Host allowed for a loopback-bound Web console (repeatable)")
 	fmt.Println("  -v                 show version")
 	fmt.Println("  -help              show this help message")
 	fmt.Println("\nExamples:")

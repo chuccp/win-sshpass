@@ -53,9 +53,23 @@ const (
 // It returns a Config populated from the arguments and any trailing command
 // string.
 func ParseSSHArgs(args []string) (*cfgpkg.Config, string) {
+	config, command, _ := parseSSHArgs(args)
+	return config, command
+}
+
+// SSHArgsUserExplicit reports whether args contain an explicit user@host
+// destination. Bare-host forms inherit the configured username instead of
+// overriding it with ParseSSHArgs's default "root".
+func SSHArgsUserExplicit(args []string) bool {
+	_, _, explicit := parseSSHArgs(args)
+	return explicit
+}
+
+func parseSSHArgs(args []string) (*cfgpkg.Config, string, bool) {
 	config := cfgpkg.NewConfig()
 	config.Port = "" // clear default; only set if -p is explicitly used
 	var command string
+	userExplicit := false
 
 	i := 0
 	for i < len(args) {
@@ -109,6 +123,7 @@ func ParseSSHArgs(args []string) (*cfgpkg.Config, string) {
 			if len(parts) == 2 {
 				config.User = parts[0]
 				config.Host = parts[1]
+				userExplicit = true
 			}
 			i++
 			continue
@@ -127,7 +142,7 @@ func ParseSSHArgs(args []string) (*cfgpkg.Config, string) {
 		i++
 	}
 
-	return config, command
+	return config, command, userExplicit
 }
 
 // ParseSCPArgs parses scp command arguments. It returns a Config populated from
@@ -183,10 +198,32 @@ func ParseSCPArgs(args []string) (*cfgpkg.Config, []string) {
 // from rsync-specific flags and the remaining rsync arguments (including any
 // user@host:path token).
 func ParseRsyncArgs(args []string) (*cfgpkg.Config, []string) {
+	config, rsyncArgs, err := ParseRsyncArgsStrict(args)
+	if err != nil {
+		// The legacy signature has no error return. Return no operands so
+		// RunRsync fails cleanly rather than misinterpreting option values as
+		// file paths and transferring in the wrong direction.
+		return config, nil
+	}
+	return config, rsyncArgs
+}
+
+var rsyncLongNoArgOptions = map[string]struct{}{
+	"archive": {}, "verbose": {}, "compress": {}, "recursive": {}, "links": {},
+	"perms": {}, "times": {}, "group": {}, "owner": {}, "devices": {}, "specials": {},
+	"human-readable": {}, "progress": {},
+}
+
+// ParseRsyncArgsStrict is the checked variant of ParseRsyncArgs used by the
+// CLI. Only options that this SFTP-backed implementation safely ignores are
+// accepted; everything else is rejected instead of treating an option value
+// (for example the ".git" in "--exclude .git") as a source operand.
+func ParseRsyncArgsStrict(args []string) (*cfgpkg.Config, []string, error) {
 	config := cfgpkg.NewConfig()
 	config.User = "" // clear default; only set if user@host:path is found
 	config.Port = "" // clear default; only set if --port= is explicitly used
 	var rsyncArgs []string
+	optionsDone := false
 
 	i := 0
 	for i < len(args) {
@@ -195,22 +232,69 @@ func ParseRsyncArgs(args []string) (*cfgpkg.Config, []string) {
 			i++
 			continue
 		}
-		if arg == "-e" && i+1 < len(args) {
-			// skip -e ssh option
-			i += 2
-			continue
-		}
-		if strings.HasPrefix(arg, "--rsh=") {
-			// skip --rsh=ssh option
+		if !optionsDone && arg == "--" {
+			optionsDone = true
 			i++
 			continue
 		}
-		if strings.HasPrefix(arg, "--port=") {
-			// --port=N format (rsync uses -p for --perms, not port)
-			portPart := arg[len("--port="):]
-			if isAllDigits(portPart) {
-				config.Port = portPart
+		if !optionsDone && strings.HasPrefix(arg, "--") {
+			name, value, hasValue := strings.Cut(strings.TrimPrefix(arg, "--"), "=")
+			switch name {
+			case "port":
+				if !hasValue {
+					if i+1 >= len(args) {
+						return config, nil, fmt.Errorf("rsync --port requires a value")
+					}
+					i++
+					value = args[i]
+				}
+				if !isAllDigits(value) {
+					return config, nil, fmt.Errorf("invalid rsync port %q", value)
+				}
+				config.Port = value
+			case "rsh":
+				if !hasValue {
+					if i+1 >= len(args) {
+						return config, nil, fmt.Errorf("rsync --rsh requires a value")
+					}
+					i++
+				}
+			default:
+				if hasValue {
+					return config, nil, fmt.Errorf("unsupported rsync option %q", arg)
+				}
+				if _, ok := rsyncLongNoArgOptions[name]; !ok {
+					return config, nil, fmt.Errorf("unsupported rsync option %q", arg)
+				}
+				rsyncArgs = append(rsyncArgs, arg)
 			}
+			i++
+			continue
+		}
+		if !optionsDone && strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			if arg == "-e" {
+				if i+1 >= len(args) {
+					return config, nil, fmt.Errorf("rsync -e requires a value")
+				}
+				i += 2
+				continue
+			}
+			if strings.HasPrefix(arg, "-e") {
+				// Attached form, e.g. -essh.
+				i++
+				continue
+			}
+			supported := true
+			for _, ch := range arg[1:] {
+				if !strings.ContainsRune("avzrlptgoDhq", ch) {
+					supported = false
+					break
+				}
+			}
+			if !supported {
+				return config, nil, fmt.Errorf("unsupported rsync option %q", arg)
+			}
+			rsyncArgs = append(rsyncArgs, arg)
 			i++
 			continue
 		}
@@ -224,7 +308,7 @@ func ParseRsyncArgs(args []string) (*cfgpkg.Config, []string) {
 		i++
 	}
 
-	return config, rsyncArgs
+	return config, rsyncArgs, nil
 }
 
 // JoinArgs joins command arguments with the spaces used by the existing CLI

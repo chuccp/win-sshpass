@@ -42,7 +42,7 @@ func RunCommand(client *ssh.Client, command string, opts CommandOptions) error {
 }
 
 // Capture executes a command with empty stdin and captures its output.
-func Capture(client *ssh.Client, command string) (stdout, stderr string, exitCode int, err error) {
+func Capture(client *ssh.Client, command string, agentForwarded bool) (stdout, stderr string, exitCode int, err error) {
 	session, err := client.NewSession()
 	if err != nil {
 		return "", "", -1, fmt.Errorf("failed to create session: %w", err)
@@ -52,6 +52,9 @@ func Capture(client *ssh.Client, command string) (stdout, stderr string, exitCod
 	var outBuf, errBuf bytes.Buffer
 	session.Stdout = &outBuf
 	session.Stderr = &errBuf
+	if agentForwarded {
+		connect.RequestAgentForwarding(session)
+	}
 	runErr := session.Run(command)
 	stdout = outBuf.String()
 	stderr = errBuf.String()

@@ -1,0 +1,50 @@
+package webapp
+
+import (
+	"errors"
+	"strings"
+	"testing"
+
+	sshpass "github.com/chuccp/win-sshpass"
+)
+
+func newMCPWriteTestApp(t *testing.T, files *fakeWebFileSystem) (*webApp, string) {
+	t.Helper()
+	provider := &fakeFileClient{fakeWebExecutor: &fakeWebExecutor{}, files: files}
+	app, _ := newWebTestApp(t, provider, nil)
+	app.auto = &sshpass.Config{Host: "example.com"}
+	return app, initMCPTransferSession(t, app)
+}
+
+func TestMCPSftpWriteReplacesDestinationViaTemporaryFile(t *testing.T) {
+	files := &fakeWebFileSystem{}
+	app, sessionID := newMCPWriteTestApp(t, files)
+	out := callMCPCommandToolForTest(t, app, sessionID, "sftp_write", map[string]any{
+		"path":    "/home/root/file.txt",
+		"content": "new contents",
+	})
+	if out.IsError {
+		t.Fatalf("sftp_write error: %s", out.Text)
+	}
+	if !strings.HasPrefix(files.created, "/home/root/.win-sshpass-upload-") || !strings.HasSuffix(files.created, ".tmp") {
+		t.Fatalf("sftp_write did not stage a temp file: %q", files.created)
+	}
+	if files.replacedFrom != files.created || files.replacedTo != "/home/root/file.txt" || files.createdBuf.String() != "new contents" {
+		t.Fatalf("sftp_write staging/replace = created:%q from:%q to:%q content:%q", files.created, files.replacedFrom, files.replacedTo, files.createdBuf.String())
+	}
+}
+
+func TestMCPSftpWriteFailureKeepsDestination(t *testing.T) {
+	files := &fakeWebFileSystem{replaceErr: errors.New("rename failed")}
+	app, sessionID := newMCPWriteTestApp(t, files)
+	out := callMCPCommandToolForTest(t, app, sessionID, "sftp_write", map[string]any{
+		"path":    "/home/root/file.txt",
+		"content": "new contents",
+	})
+	if !out.IsError || !strings.Contains(out.Text, "cannot finalize file write") {
+		t.Fatalf("sftp_write result = %+v, want finalize error", out)
+	}
+	if len(files.removed) != 1 || files.removed[0] != files.created {
+		t.Fatalf("cleanup = %v, want only temp path %q", files.removed, files.created)
+	}
+}

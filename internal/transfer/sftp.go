@@ -51,6 +51,12 @@ func (c *Client) Stat(remotePath string) error {
 	return err
 }
 
+// StatInfo returns metadata for an existing remote path. Copy commands use it
+// to check that a multi-file destination is an existing directory.
+func (c *Client) StatInfo(remotePath string) (os.FileInfo, error) {
+	return c.sftpClient.Stat(remotePath)
+}
+
 // Upload uploads a local file or directory to the remote path.
 func (c *Client) Upload(localPath, remotePath string) error {
 	return uploadFile(c.sftpClient, localPath, remotePath, c.resetTimeout, c.progress, c.resume)
@@ -394,16 +400,23 @@ func downloadSingleFile(sftpClient *sftp.Client, remotePath, localPath string, r
 // downloadDirectory downloads an entire directory
 func downloadDirectory(sftpClient *sftp.Client, remotePath, localPath string, resetTimeout func(), progress ProgressFunc, resume bool) error {
 	// get remote directory name (trim trailing / to avoid remoteBaseName returning empty string)
-	remoteBase := remoteBaseName(strings.TrimSuffix(remotePath, "/"))
+	remoteRoot := strings.TrimRight(remotePath, "/")
+	remoteBase := ""
+	if remoteRoot != "" {
+		remoteBase = remoteBaseName(remoteRoot)
+	}
 
 	// ensure local directory exists
-	localDir := joinLocalPath(localPath, remoteBase)
+	localDir := localPath
+	if remoteBase != "" {
+		localDir = joinLocalPath(localPath, remoteBase)
+	}
 	if err := os.MkdirAll(localDir, 0755); err != nil {
 		return fmt.Errorf("failed to create local directory: %w", err)
 	}
 
 	// ensure remote path ends with / for relative path calculation
-	remotePath = strings.TrimSuffix(remotePath, "/") + "/"
+	remotePath = remoteRoot + "/"
 
 	// walk remote directory
 	walker := sftpClient.Walk(remotePath)
@@ -420,8 +433,13 @@ func downloadDirectory(sftpClient *sftp.Client, remotePath, localPath string, re
 			continue
 		}
 
-		// local full path
-		localFullPath := joinLocalPath(localDir, relPath)
+		// Remote names are untrusted: on Windows a backslash in a POSIX remote
+		// filename is a path separator locally, so verify the joined path stays
+		// under localDir before creating directories or files.
+		localFullPath, err := safeLocalJoin(localDir, relPath)
+		if err != nil {
+			return fmt.Errorf("unsafe remote path %q: %w", remoteFilePath, err)
+		}
 
 		info := walker.Stat()
 		if info.IsDir() {
@@ -443,6 +461,26 @@ func downloadDirectory(sftpClient *sftp.Client, remotePath, localPath string, re
 func joinRemotePath(elems ...string) string { return path.Join(elems...) }
 
 func joinLocalPath(elems ...string) string { return filepath.Join(elems...) }
+
+func safeLocalJoin(root, rel string) (string, error) {
+	candidate := joinLocalPath(root, filepath.FromSlash(rel))
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
+	absCandidate, err := filepath.Abs(candidate)
+	if err != nil {
+		return "", err
+	}
+	relative, err := filepath.Rel(absRoot, absCandidate)
+	if err != nil {
+		return "", err
+	}
+	if relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) || filepath.IsAbs(relative) {
+		return "", fmt.Errorf("path escapes destination directory")
+	}
+	return candidate, nil
+}
 
 func remoteBaseName(p string) string { return path.Base(p) }
 

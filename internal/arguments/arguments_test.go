@@ -1,6 +1,9 @@
 package arguments
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestDetectCommandTypeOnlyUsesLeadingCommand(t *testing.T) {
 	tests := []struct {
@@ -334,6 +337,29 @@ func TestParseRsyncArgsContent(t *testing.T) {
 		if a != want[i] {
 			t.Errorf("rsyncArgs[%d] = %q, want %q", i, a, want[i])
 		}
+	}
+}
+
+func TestParseRsyncArgsStrictRejectsUnsupportedOption(t *testing.T) {
+	args := []string{"rsync", "-av", "--exclude", ".git", "host:/srv/data/", "./backup/"}
+	_, parsed, err := ParseRsyncArgsStrict(args)
+	if err == nil || !strings.Contains(err.Error(), `unsupported rsync option "--exclude"`) {
+		t.Fatalf("ParseRsyncArgsStrict error = %v, parsed operands=%v", err, parsed)
+	}
+	if _, operands := ParseRsyncArgs(args); len(operands) != 0 {
+		t.Fatalf("legacy ParseRsyncArgs returned operands for unsupported args: %v", operands)
+	}
+}
+
+func TestSSHArgsUserExplicit(t *testing.T) {
+	if SSHArgsUserExplicit([]string{"ssh", "root@host", "whoami"}) != true {
+		t.Error("explicit user@host not reported")
+	}
+	if SSHArgsUserExplicit([]string{"ssh", "host", "whoami"}) {
+		t.Error("bare host incorrectly reported as explicit user")
+	}
+	if SSHArgsUserExplicit([]string{"ssh", "-p", "2222", "host", "echo", "a@b"}) {
+		t.Error("command argument containing @ incorrectly reported as explicit user")
 	}
 }
 

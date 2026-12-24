@@ -46,9 +46,9 @@ type Monitor struct {
 	logger   *slog.Logger
 
 	mu            sync.Mutex
-	recent        []byte // rolling buffer of recent output
-	Handled       bool   // set when a command is being handled (prevents re-trigger)
-	promptWaiting bool   // a handler prompt is blocked on input
+	recent        []byte      // rolling buffer of recent output
+	Handled       bool        // set when a command is being handled (prevents re-trigger)
+	promptWaiting bool        // a handler prompt is blocked on input
 	cprWindow     []time.Time // timestamps of cursor-position queries awaiting a reply
 
 	inputMu     sync.Mutex
@@ -237,9 +237,10 @@ func (m *Monitor) WrapOutput(w io.Writer) io.Writer {
 // outputWriter wraps the session stdout writer, passing all output through
 // while scanning for rz/sz "command not found" patterns and cursor queries.
 type outputWriter struct {
-	monitor *Monitor
-	out     io.Writer
-	qcarry  []byte // tail of the previous chunk, for split ESC[6n queries
+	monitor   *Monitor
+	out       io.Writer
+	qcarry    []byte // tail of the previous chunk, for split ESC[6n queries
+	scanCarry []byte // tail of the previous chunk, for split not-found markers
 }
 
 func (w *outputWriter) Write(p []byte) (int, error) {
@@ -249,6 +250,17 @@ func (w *outputWriter) Write(p []byte) (int, error) {
 	// Track cursor-position queries so their replies can be recognized on the
 	// input side (see noteCPReply).
 	w.countCursorQueries(p)
+
+	// Check a small tail as well as the new chunk so a not-found marker split
+	// across SSH output reads is still detected.
+	scan := append(append([]byte(nil), w.scanCarry...), p...)
+	hasNotFound := containsNotFound(scan)
+	const scanCarrySize = 64
+	if len(scan) > scanCarrySize {
+		w.scanCarry = append(w.scanCarry[:0], scan[len(scan)-scanCarrySize:]...)
+	} else {
+		w.scanCarry = append(w.scanCarry[:0], scan...)
+	}
 
 	w.monitor.mu.Lock()
 
@@ -264,10 +276,16 @@ func (w *outputWriter) Write(p []byte) (int, error) {
 		w.monitor.recent = w.monitor.recent[len(w.monitor.recent)-4096:]
 	}
 
-	// Check if the new output contains "not found"
-	if containsNotFound(p) {
+	// Check if the new output (including a marker split over reads) contains "not found"
+	if hasNotFound {
 		// Look for rz/sz command in the rolling buffer, near the "not found" line
 		cmd, args := extractCommandFromNotFound(w.monitor.recent)
+		if cmd == "" {
+			// Some terminal/readline modes do not echo the command line. Fall
+			// back to the command actually typed by the user, but still require
+			// that command to be rz/sz: arbitrary output alone must not trigger.
+			cmd, args = w.monitor.capturedRzszCommand()
+		}
 		if cmd != "" && len(args) == 0 {
 			args = w.monitor.argsFromCapturedInput(cmd)
 		}
@@ -338,8 +356,9 @@ func (w *outputWriter) countCursorQueries(p []byte) {
 
 // containsNotFound checks if the output contains a "command not found" pattern.
 func containsNotFound(p []byte) bool {
+	lower := asciiLowerBytes(p)
 	for _, marker := range notFoundMarkers {
-		if bytes.Contains(bytes.ToLower(p), []byte(marker)) {
+		if bytes.Contains(lower, []byte(marker)) {
 			return true
 		}
 	}
@@ -349,8 +368,20 @@ func containsNotFound(p []byte) bool {
 var notFoundMarkers = []string{
 	"not found",
 	"未找到命令",
-	"no such file or directory",
 }
+
+func asciiLowerBytes(p []byte) []byte {
+	out := make([]byte, len(p))
+	copy(out, p)
+	for i, b := range out {
+		if b >= 'A' && b <= 'Z' {
+			out[i] = b + ('a' - 'A')
+		}
+	}
+	return out
+}
+
+func asciiLowerString(s string) string { return string(asciiLowerBytes([]byte(s))) }
 
 func latestNotFoundMarker(s string) int {
 	latest := -1
@@ -370,7 +401,10 @@ func extractCommandFromNotFound(buf []byte) (string, []string) {
 	s := string(buf)
 
 	// Find "not found" (case-insensitive)
-	lowerS := strings.ToLower(s)
+	// ASCII-only lowering preserves byte offsets. strings.ToLower can change
+	// UTF-8 length for some Unicode characters, which would make nfIdx exceed
+	// len(s) below and panic on untrusted terminal output.
+	lowerS := asciiLowerString(s)
 	nfIdx := latestNotFoundMarker(lowerS)
 	if nfIdx < 0 {
 		return "", nil
@@ -412,10 +446,13 @@ func extractCommandFromNotFound(buf []byte) (string, []string) {
 		return "", nil
 	}
 
-	// Find the echoed command line (the line before "not found")
+	// Find the echoed command line (the line before "not found"). Do not act
+	// merely because arbitrary program output contains a shell-looking error:
+	// the preceding line must look like a prompt followed by rz/sz (or start
+	// directly with it).
 	prevLineEnd := lineStart - 1
 	if prevLineEnd <= 0 {
-		return cmd, nil
+		return "", nil
 	}
 	prevLineStart := strings.LastIndex(s[:prevLineEnd], "\n")
 	if prevLineStart < 0 {
@@ -426,22 +463,41 @@ func extractCommandFromNotFound(buf []byte) (string, []string) {
 	echoedLine := strings.TrimRight(s[prevLineStart:prevLineEnd], "\r")
 
 	// Parse args from the echoed line
-	fields := strings.Fields(echoedLine)
+	fields := strings.Fields(cleanArg(echoedLine))
+	commandIndex := -1
 	for i, f := range fields {
-		if f == cmd {
-			return cmd, fields[i+1:]
+		if f != cmd {
+			continue
+		}
+		if i == 0 || looksLikeShellPrompt(fields[i-1]) {
+			commandIndex = i
+			break
 		}
 	}
+	if commandIndex < 0 {
+		return "", nil
+	}
+	return cmd, fields[commandIndex+1:]
+}
 
-	return cmd, nil
+func looksLikeShellPrompt(token string) bool {
+	if token == "" {
+		return false
+	}
+	switch token[len(token)-1] {
+	case '#', '$', '%', '>':
+		return true
+	default:
+		return false
+	}
 }
 
 type terminalInputMirror struct {
-	r        io.Reader
-	monitor  *Monitor
-	seq      []byte // escape sequence being assembled
-	outQ     []byte // assembled bytes waiting for the pump
-	sawTerm  bool   // last diverted byte was a line terminator
+	r       io.Reader
+	monitor *Monitor
+	seq     []byte // escape sequence being assembled
+	outQ    []byte // assembled bytes waiting for the pump
+	sawTerm bool   // last diverted byte was a line terminator
 }
 
 // Read forwards terminal input to the session's stdin pump while mirroring it
@@ -581,6 +637,22 @@ func (m *Monitor) argsFromCapturedInput(command string) []string {
 	line := m.lastCommand
 	m.inputMu.Unlock()
 	return argsFromCommandLine(line, command)
+}
+
+func (m *Monitor) capturedRzszCommand() (string, []string) {
+	m.inputMu.Lock()
+	line := m.lastCommand
+	m.inputMu.Unlock()
+	fields := strings.Fields(line)
+	if len(fields) == 0 {
+		return "", nil
+	}
+	switch fields[0] {
+	case "rz", "sz":
+		return fields[0], fields[1:]
+	default:
+		return "", nil
+	}
 }
 
 func argsFromCommandLine(line, command string) []string {

@@ -18,6 +18,8 @@ type Forwarder struct {
 	done      chan struct{}
 	closeOnce sync.Once
 	closeErr  error
+	handlers  sync.WaitGroup
+	waitErr   error
 
 	mu     sync.Mutex
 	active map[net.Conn]struct{}
@@ -80,13 +82,28 @@ func (f *Forwarder) acceptLoop() {
 	for {
 		conn, err := f.listener.Accept()
 		if err != nil {
-			return // listener closed
+			f.mu.Lock()
+			closed := f.closed
+			if !closed {
+				f.waitErr = err
+			}
+			f.mu.Unlock()
+			if !closed {
+				// An unexpected listener failure must not leave active
+				// handlers (or Wait) blocked forever.
+				_ = f.Close()
+			}
+			return
 		}
 		if !f.track(conn) {
 			conn.Close()
 			return
 		}
-		go f.handle(conn)
+		f.handlers.Add(1)
+		go func() {
+			defer f.handlers.Done()
+			f.handle(conn)
+		}()
 	}
 }
 
@@ -107,6 +124,11 @@ func (f *Forwarder) handle(conn net.Conn) {
 	if err != nil {
 		return
 	}
+	if !f.track(upstream) {
+		_ = upstream.Close()
+		return
+	}
+	defer f.untrack(upstream)
 	defer upstream.Close()
 
 	// Bidirectional copy. Propagate EOF with CloseWrite so a half-closed
@@ -164,8 +186,6 @@ func (f *Forwarder) untrack(conn net.Conn) {
 // call multiple times.
 func (f *Forwarder) Close() error {
 	f.closeOnce.Do(func() {
-		f.closeErr = f.listener.Close()
-
 		f.mu.Lock()
 		f.closed = true
 		connections := make([]net.Conn, 0, len(f.active))
@@ -173,6 +193,7 @@ func (f *Forwarder) Close() error {
 			connections = append(connections, conn)
 		}
 		f.mu.Unlock()
+		f.closeErr = f.listener.Close()
 		for _, conn := range connections {
 			conn.Close()
 		}
@@ -184,5 +205,8 @@ func (f *Forwarder) Close() error {
 // error).
 func (f *Forwarder) Wait() error {
 	<-f.done
-	return nil
+	f.handlers.Wait()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.waitErr
 }

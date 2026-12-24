@@ -274,6 +274,31 @@ func TestDeployPublicKeyValidation(t *testing.T) {
 	}
 }
 
+type captureExecutor struct {
+	script string
+}
+
+func (e *captureExecutor) Exec(script string) error {
+	e.script = script
+	return nil
+}
+
+func TestDeployPublicKeyScriptHandlesMissingNewlineAndStopsOnFailure(t *testing.T) {
+	c := &captureExecutor{}
+	key := "ssh-ed25519 AAAA test"
+	if err := DeployPublicKey(c, []byte(key+"\n")); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"set -e", "printf '\\n%s\\n' '" + key + "'", "grep -qxF '" + key + "'"} {
+		if !strings.Contains(c.script, want) {
+			t.Errorf("deploy script missing %q:\n%s", want, c.script)
+		}
+	}
+	if strings.Contains(c.script, "|| echo ") {
+		t.Errorf("deploy script still appends without ensuring a newline:\n%s", c.script)
+	}
+}
+
 type testExecutor struct{}
 
 func (testExecutor) Exec(string) error { return nil }

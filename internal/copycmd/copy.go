@@ -2,6 +2,7 @@ package copycmd
 
 import (
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/chuccp/win-sshpass/internal/arguments"
@@ -19,6 +20,12 @@ type OpenTransfer func() (FileTransfer, error)
 
 // RunSCP executes the scp-compatible transfer syntax.
 func RunSCP(open OpenTransfer, args []string) error {
+	for _, arg := range args {
+		if strings.HasPrefix(arg, "-") {
+			return fmt.Errorf("unsupported scp option %q", arg)
+		}
+	}
+
 	conn, err := open()
 	if err != nil {
 		return err
@@ -69,6 +76,10 @@ func RunSCP(open OpenTransfer, args []string) error {
 		return err
 	}
 
+	if isUpload && len(localFiles) > 1 && !destinationIsDirectory(conn, remotePath) {
+		return fmt.Errorf("scp destination %q must be an existing directory when copying multiple files", remotePath)
+	}
+
 	if isUpload {
 		for _, lf := range localFiles {
 			if err := conn.Upload(lf, remotePath); err != nil {
@@ -88,6 +99,12 @@ func RunSCP(open OpenTransfer, args []string) error {
 
 // RunRsync executes the rsync-compatible transfer syntax.
 func RunRsync(open OpenTransfer, args []string) error {
+	_, parsedArgs, err := arguments.ParseRsyncArgsStrict(args)
+	if err != nil {
+		return err
+	}
+	args = parsedArgs
+
 	// simple implementation: parse source and target
 	var remoteArg string
 	var remoteCount int
@@ -137,6 +154,9 @@ func RunRsync(open OpenTransfer, args []string) error {
 		if err != nil {
 			return err
 		}
+		if len(localArgs) > 1 && !destinationIsDirectory(conn, rPath) {
+			return fmt.Errorf("rsync destination %q must be an existing directory when copying multiple files", rPath)
+		}
 		for _, lf := range localArgs {
 			if err := conn.Upload(lf, rPath); err != nil {
 				return err
@@ -167,4 +187,23 @@ func cleanRemotePath(p string) (string, error) {
 		return "", fmt.Errorf("remote path %q looks like a Windows local path (Git Bash path conversion); use '//' prefix to avoid conversion, e.g. //tmp/file instead of /tmp/file", p)
 	}
 	return p, nil
+}
+
+type remoteDirectoryStatter interface {
+	StatInfo(remotePath string) (os.FileInfo, error)
+}
+
+// destinationIsDirectory requires a real directory for multi-source uploads.
+// A trailing slash is also accepted: the transfer layer treats it as a
+// directory target and creates it if needed.
+func destinationIsDirectory(conn FileTransfer, remotePath string) bool {
+	if strings.HasSuffix(remotePath, "/") {
+		return true
+	}
+	statter, ok := conn.(remoteDirectoryStatter)
+	if !ok {
+		return false
+	}
+	info, err := statter.StatInfo(remotePath)
+	return err == nil && info.IsDir()
 }

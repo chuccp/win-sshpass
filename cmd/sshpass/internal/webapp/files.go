@@ -1,9 +1,12 @@
 package webapp
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"mime"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"path"
@@ -19,6 +22,7 @@ type webFileSystem interface {
 	ReadDir(string) ([]os.FileInfo, error)
 	Open(string) (io.ReadCloser, error)
 	Create(string) (io.WriteCloser, error)
+	ReplaceFile(oldPath, newPath string) error
 	Stat(string) (os.FileInfo, error)
 	MkdirAll(string) error
 	Remove(string) error
@@ -62,9 +66,17 @@ func (f *sftpWebFileSystem) Getwd() (string, error)                  { return f.
 func (f *sftpWebFileSystem) ReadDir(p string) ([]os.FileInfo, error) { return f.client.ReadDir(p) }
 func (f *sftpWebFileSystem) Open(p string) (io.ReadCloser, error)    { return f.client.Open(p) }
 func (f *sftpWebFileSystem) Create(p string) (io.WriteCloser, error) { return f.client.Create(p) }
-func (f *sftpWebFileSystem) Stat(p string) (os.FileInfo, error)      { return f.client.Stat(p) }
-func (f *sftpWebFileSystem) MkdirAll(p string) error                 { return f.client.MkdirAll(p) }
-func (f *sftpWebFileSystem) Remove(p string) error                   { return f.client.Remove(p) }
+func (f *sftpWebFileSystem) ReplaceFile(oldPath, newPath string) error {
+	if err := f.client.PosixRename(oldPath, newPath); err == nil {
+		return nil
+	} else if renameErr := f.client.Rename(oldPath, newPath); renameErr != nil {
+		return fmt.Errorf("cannot replace %s: %w", newPath, err)
+	}
+	return nil
+}
+func (f *sftpWebFileSystem) Stat(p string) (os.FileInfo, error) { return f.client.Stat(p) }
+func (f *sftpWebFileSystem) MkdirAll(p string) error            { return f.client.MkdirAll(p) }
+func (f *sftpWebFileSystem) Remove(p string) error              { return f.client.Remove(p) }
 func (f *sftpWebFileSystem) RemoveDirectory(p string) error {
 	return f.client.RemoveDirectory(p)
 }
@@ -192,6 +204,8 @@ func (a *webApp) handleUpload(w http.ResponseWriter, r *http.Request) {
 	defer files.Close()
 
 	r.Body = http.MaxBytesReader(w, r.Body, webMaxUploadBytes)
+	bodyCounter := &countingReadCloser{ReadCloser: r.Body}
+	r.Body = bodyCounter
 	reader, err := r.MultipartReader()
 	if err != nil {
 		webError(w, "multipart upload required", http.StatusBadRequest)
@@ -229,22 +243,46 @@ func (a *webApp) handleUpload(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			remotePath := path.Join(targetDir, name)
-			file, err := files.Create(remotePath)
+			tempPath, err := newUploadTempPath(targetDir)
 			if err != nil {
 				part.Close()
-				webError(w, "cannot create remote file: "+err.Error(), http.StatusBadGateway)
+				webError(w, "cannot prepare upload: "+err.Error(), http.StatusInternalServerError)
+				return
+			}
+			file, err := files.Create(tempPath)
+			if err != nil {
+				part.Close()
+				webError(w, "cannot create temporary upload file: "+err.Error(), http.StatusBadGateway)
 				return
 			}
 			written, copyErr := io.Copy(file, part)
 			closeErr := file.Close()
 			part.Close()
 			if copyErr != nil || closeErr != nil {
-				_ = files.Remove(remotePath)
+				_ = files.Remove(tempPath)
 				if copyErr != nil {
 					webError(w, "upload failed: "+copyErr.Error(), http.StatusBadGateway)
 				} else {
 					webError(w, "upload failed: "+closeErr.Error(), http.StatusBadGateway)
 				}
+				return
+			}
+			// Part.Read can report a clean EOF if the client vanishes before
+			// the closing boundary. Verify the complete multipart envelope and
+			// Content-Length before promoting the temp file into place.
+			if err := finishMultipartUpload(reader); err != nil {
+				_ = files.Remove(tempPath)
+				webError(w, "upload incomplete: "+err.Error(), http.StatusBadGateway)
+				return
+			}
+			if r.ContentLength >= 0 && bodyCounter.n != r.ContentLength {
+				_ = files.Remove(tempPath)
+				webError(w, "upload incomplete: request body length mismatch", http.StatusBadGateway)
+				return
+			}
+			if err := files.ReplaceFile(tempPath, remotePath); err != nil {
+				_ = files.Remove(tempPath)
+				webError(w, "cannot finalize upload: "+err.Error(), http.StatusBadGateway)
 				return
 			}
 			writeWebJSON(w, http.StatusOK, map[string]any{
@@ -258,6 +296,45 @@ func (a *webApp) handleUpload(w http.ResponseWriter, r *http.Request) {
 		part.Close()
 	}
 	webError(w, "no file data in upload", http.StatusBadRequest)
+}
+
+type countingReadCloser struct {
+	io.ReadCloser
+	n int64
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	n, err := c.ReadCloser.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+func finishMultipartUpload(reader *multipart.Reader) error {
+	for {
+		part, err := reader.NextPart()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		_, copyErr := io.Copy(io.Discard, part)
+		closeErr := part.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+	}
+}
+
+func newUploadTempPath(dir string) (string, error) {
+	var data [12]byte
+	if _, err := rand.Read(data[:]); err != nil {
+		return "", err
+	}
+	return path.Join(dir, ".win-sshpass-upload-"+hex.EncodeToString(data[:])+".tmp"), nil
 }
 
 func safeRemoteName(name string) string {

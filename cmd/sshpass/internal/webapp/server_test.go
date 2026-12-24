@@ -54,15 +54,18 @@ func (f fakeFileInfo) IsDir() bool        { return f.dir }
 func (f fakeFileInfo) Sys() any           { return nil }
 
 type fakeWebFileSystem struct {
-	cwd        string
-	entries    []os.FileInfo
-	contents   []byte
-	statInfo   os.FileInfo
-	created    string
-	createdBuf bytes.Buffer
-	mkdirs     []string
-	removed    []string
-	closeCount int
+	cwd          string
+	entries      []os.FileInfo
+	contents     []byte
+	statInfo     os.FileInfo
+	created      string
+	createdBuf   bytes.Buffer
+	replacedFrom string
+	replacedTo   string
+	replaceErr   error
+	mkdirs       []string
+	removed      []string
+	closeCount   int
 }
 
 func (f *fakeWebFileSystem) Getwd() (string, error) { return f.cwd, nil }
@@ -76,6 +79,11 @@ func (f *fakeWebFileSystem) Create(p string) (io.WriteCloser, error) {
 	f.created = p
 	f.createdBuf.Reset()
 	return nopWriteCloser{&f.createdBuf}, nil
+}
+func (f *fakeWebFileSystem) ReplaceFile(oldPath, newPath string) error {
+	f.replacedFrom = oldPath
+	f.replacedTo = newPath
+	return f.replaceErr
 }
 func (f *fakeWebFileSystem) Stat(string) (os.FileInfo, error) {
 	if f.statInfo == nil {
@@ -242,7 +250,7 @@ func TestWebConnectAndCookie(t *testing.T) {
 	if !config.PasswordSet || config.Password != "secret" || config.KeyPath != "/tmp/key" {
 		t.Errorf("auth config = %+v", config)
 	}
-	if config.Timeout != 120 || config.ConnectTimeout != 5 || config.Retries != 2 {
+	if config.Timeout != 0 || config.ConnectTimeout != 5 || config.Retries != 2 {
 		t.Errorf("timeout config = %+v", config)
 	}
 	if !config.UseAgent || !config.StrictHostKey || config.ProxyURL != "socks5://127.0.0.1:1080" {
@@ -466,8 +474,43 @@ func TestWebFileUpload(t *testing.T) {
 	if response.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
 	}
-	if files.created != "/home/root/upload.txt" || files.createdBuf.String() != "uploaded content" {
-		t.Errorf("uploaded path/content = %q/%q", files.created, files.createdBuf.String())
+	if !strings.HasPrefix(files.created, "/home/root/.win-sshpass-upload-") || !strings.HasSuffix(files.created, ".tmp") ||
+		files.replacedFrom != files.created || files.replacedTo != "/home/root/upload.txt" ||
+		files.createdBuf.String() != "uploaded content" {
+		t.Errorf("uploaded temp/final/content = %q/%q/%q", files.created, files.replacedTo, files.createdBuf.String())
+	}
+}
+
+func TestWebUploadFailureKeepsOriginalDestination(t *testing.T) {
+	files := &fakeWebFileSystem{replaceErr: errors.New("rename failed")}
+	provider := &fakeFileClient{fakeWebExecutor: &fakeWebExecutor{}, files: files}
+	app, _ := newWebTestApp(t, provider, nil)
+	cookie := connectWebTest(t, app)
+
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	_ = writer.WriteField("path", "/home/root")
+	filePart, err := writer.CreateFormFile("file", "upload.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = filePart.Write([]byte("new content"))
+	_ = writer.Close()
+	request := httptest.NewRequest(http.MethodPost, "/api/upload", &body)
+	request.Header.Set("Content-Type", writer.FormDataContentType())
+	request.AddCookie(cookie)
+	response := httptest.NewRecorder()
+	app.Handler().ServeHTTP(response, request)
+	if response.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502; body = %s", response.Code, response.Body.String())
+	}
+	for _, removed := range files.removed {
+		if removed == "/home/root/upload.txt" {
+			t.Fatalf("failed upload removed the original destination: %v", files.removed)
+		}
+	}
+	if len(files.removed) != 1 || files.removed[0] != files.created {
+		t.Errorf("failed upload cleanup = %v, want only temp path %q", files.removed, files.created)
 	}
 }
 
@@ -658,6 +701,52 @@ func TestWebCrossOriginRejected(t *testing.T) {
 	app.Handler().ServeHTTP(response, request)
 	if response.Code != http.StatusForbidden {
 		t.Errorf("status = %d, want 403", response.Code)
+	}
+}
+
+func TestWebRejectsNonLoopbackHostWhenBoundToLoopback(t *testing.T) {
+	client := &fakeWebExecutor{}
+	app, _ := newWebTestApp(t, client, nil)
+	app.restrictHosts = true
+
+	for _, host := range []string{"attacker.example:6326", "127.0.0.1.attacker.example:6326"} {
+		request := httptest.NewRequest(http.MethodGet, "http://"+host+"/", nil)
+		request.Host = host
+		response := httptest.NewRecorder()
+		app.Handler().ServeHTTP(response, request)
+		if response.Code != http.StatusForbidden {
+			t.Errorf("Host %q status = %d, want 403", host, response.Code)
+		}
+	}
+	for _, host := range []string{"localhost:6326", "127.0.0.1:6326", "[::1]:6326"} {
+		request := httptest.NewRequest(http.MethodGet, "http://"+host+"/", nil)
+		request.Host = host
+		response := httptest.NewRecorder()
+		app.Handler().ServeHTTP(response, request)
+		if response.Code != http.StatusOK {
+			t.Errorf("loopback Host %q status = %d, want 200; body=%s", host, response.Code, response.Body.String())
+		}
+	}
+	app.allowedHosts = normalizeAllowedHosts([]string{"proxy.example"})
+	request := httptest.NewRequest(http.MethodGet, "http://proxy.example:6326/", nil)
+	request.Host = "proxy.example:6326"
+	response := httptest.NewRecorder()
+	app.Handler().ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Errorf("explicitly allowed Host status = %d, want 200", response.Code)
+	}
+}
+
+func TestIsLoopbackHostHeader(t *testing.T) {
+	for _, host := range []string{"localhost", "LOCALHOST:6326", "localhost.:6326", "127.0.0.1:6326", "[::1]:6326"} {
+		if !isLoopbackHostHeader(host) {
+			t.Errorf("isLoopbackHostHeader(%q) = false, want true", host)
+		}
+	}
+	for _, host := range []string{"attacker.example:6326", "127.0.0.1.attacker.example:6326", "example.com", "0.0.0.0:6326", ""} {
+		if isLoopbackHostHeader(host) {
+			t.Errorf("isLoopbackHostHeader(%q) = true, want false", host)
+		}
 	}
 }
 

@@ -77,10 +77,22 @@ func TestExtractCommandFromNotFound(t *testing.T) {
 			wantArgs: []string{"/tmp/report.pdf"},
 		},
 		{
-			name:     "no such file format with args",
-			buf:      "[root@host ~]# rz /local/file.txt\r\nsh: rz: No such file or directory\r\n",
-			wantCmd:  "rz",
-			wantArgs: []string{"/local/file.txt"},
+			name:     "generic missing-file error must not trigger",
+			buf:      "[root@host ~]# ls rz\r\nls: rz: No such file or directory\r\n",
+			wantCmd:  "",
+			wantArgs: nil,
+		},
+		{
+			name:     "arbitrary command output must not trigger",
+			buf:      "cat build.log\r\nbash: rz: command not found\r\nnext log line\r\n",
+			wantCmd:  "",
+			wantArgs: nil,
+		},
+		{
+			name:     "unicode lowercase expansion must not panic",
+			buf:      strings.Repeat("Ⱥ", 11) + " not found\r\n",
+			wantCmd:  "",
+			wantArgs: nil,
 		},
 	}
 
@@ -100,6 +112,25 @@ func TestExtractCommandFromNotFound(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestOutputWriterDetectsMarkerSplitAcrossChunks(t *testing.T) {
+	monitor := &Monitor{}
+	var out bytes.Buffer
+	writer := &outputWriter{monitor: monitor, out: &out}
+	var got string
+	monitor.onSZ = func(remotePath, localPath string) {
+		got = remotePath
+	}
+
+	_, _ = writer.Write([]byte("sz report.pdf\r\n-bash: sz: command not fou"))
+	if got != "" {
+		t.Fatalf("handler fired before the marker was complete: %q", got)
+	}
+	_, _ = writer.Write([]byte("nd\r\n"))
+	if got != "report.pdf" {
+		t.Fatalf("split command-not-found marker was not detected, args=%q output=%q", got, out.String())
 	}
 }
 
@@ -209,15 +240,16 @@ func TestContainsNotFoundChinese(t *testing.T) {
 }
 
 func TestContainsNotFoundNoSuchFile(t *testing.T) {
-	// "No such file or directory" should be detected (covers sh fallback).
-	if !containsNotFound([]byte("sh: rz: No such file or directory\r\n")) {
-		t.Error("expected 'No such file or directory' to be detected")
+	// A generic ENOENT from an ordinary command must not be treated as a
+	// missing rz/sz executable.
+	if containsNotFound([]byte("ls: rz: No such file or directory\r\n")) {
+		t.Error("generic 'No such file or directory' must not be detected as a command-not-found marker")
 	}
 }
 
 func TestExtractCommandFromNotFoundShFormat(t *testing.T) {
 	// sh format: "sh: rz: not found"
-	cmd, args := extractCommandFromNotFound([]byte("sh: rz: not found\r\n"))
+	cmd, args := extractCommandFromNotFound([]byte("rz\r\nsh: rz: not found\r\n"))
 	if cmd != "rz" {
 		t.Errorf("cmd = %q, want rz", cmd)
 	}

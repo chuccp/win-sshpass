@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/pkg/sftp"
@@ -325,5 +326,26 @@ func TestUploadDownloadDirectoryRoundTrip(t *testing.T) {
 	}
 	if info, err := os.Stat(filepath.Join(destination, "package", "nested", "empty")); err != nil || !info.IsDir() {
 		t.Fatalf("empty directory was not downloaded: info=%v err=%v", info, err)
+	}
+}
+
+func TestSafeLocalJoinRejectsTraversal(t *testing.T) {
+	root := t.TempDir()
+	inside, err := safeLocalJoin(root, "nested/file.txt")
+	if err != nil {
+		t.Fatalf("safeLocalJoin for normal path: %v", err)
+	}
+	if rel, err := filepath.Rel(root, inside); err != nil || rel != filepath.Join("nested", "file.txt") {
+		t.Errorf("safeLocalJoin normal path = %q (rel=%q, err=%v)", inside, rel, err)
+	}
+	for _, rel := range []string{"../victim.txt", "../../victim.txt", "nested/../../victim.txt"} {
+		if _, err := safeLocalJoin(root, rel); err == nil {
+			t.Errorf("safeLocalJoin(%q) succeeded, want traversal rejection", rel)
+		}
+	}
+	if runtime.GOOS == "windows" {
+		if _, err := safeLocalJoin(root, `..\..\victim.txt`); err == nil {
+			t.Error("safeLocalJoin accepted backslash traversal on Windows")
+		}
 	}
 }

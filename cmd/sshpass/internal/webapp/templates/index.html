@@ -420,7 +420,6 @@
         <label class="field">Password<input name="password" type="password" placeholder="Empty password is allowed"></label>
         <label class="field wide">Private key path<input name="keyPath" placeholder="~/.ssh/id_ed25519"></label>
         <label class="field wide">Proxy URL<input name="proxyURL" placeholder="socks5://127.0.0.1:1080"></label>
-        <label class="field">Operation timeout<input name="timeout" type="number" min="0" value="120"></label>
         <label class="field">Connect timeout<input name="connectTimeout" type="number" min="0" value="10"></label>
         <label class="field">Connection attempts<input name="retries" type="number" min="0" value="3"></label>
         <div class="check-row">
@@ -1103,7 +1102,6 @@
           password: form.get("password"),
           keyPath: form.get("keyPath"),
           proxyURL: form.get("proxyURL"),
-          timeout: Number(form.get("timeout") || 0),
           connectTimeout: Number(form.get("connectTimeout") || 0),
           retries: Number(form.get("retries") || 0),
           useAgent: form.get("useAgent") === "on",
