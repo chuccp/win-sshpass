@@ -211,6 +211,28 @@ func TestSaveKeyPairRefusesOverwrite(t *testing.T) {
 	}
 }
 
+func TestSaveKeyPairRefusesExistingPublicKeyWithoutLeavingPrivateKey(t *testing.T) {
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "id_ed25519")
+	pubPath := keyPath + ".pub"
+	if err := os.WriteFile(pubPath, []byte("existing public key"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pair, err := GenerateKeyPair(KeyEd25519, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveKeyPair(pair, keyPath); err == nil {
+		t.Fatal("SaveKeyPair overwrote an existing public key")
+	}
+	if _, err := os.Stat(keyPath); !os.IsNotExist(err) {
+		t.Fatalf("private key was left behind after public-key refusal: %v", err)
+	}
+	if got, _ := os.ReadFile(pubPath); string(got) != "existing public key" {
+		t.Fatalf("existing public key was modified: %q", got)
+	}
+}
+
 func TestSaveKeyPairRollsBackPrivateKeyWhenPublicWriteFails(t *testing.T) {
 	dir := t.TempDir()
 	keyPath := filepath.Join(dir, "id_ed25519")

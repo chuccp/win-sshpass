@@ -23,3 +23,6 @@ func LoadConfig(filename string) (*Config, error) { return config.LoadConfig(fil
 
 // GetEnvPassword returns the SSHPASS environment value.
 func GetEnvPassword() string { return config.GetEnvPassword() }
+
+// ExpandHomePath expands a leading "~/" or "~\\" using the current user's home.
+func ExpandHomePath(path string) string { return config.ExpandHomePath(path) }

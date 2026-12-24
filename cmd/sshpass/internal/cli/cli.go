@@ -114,16 +114,19 @@ func applyParsedSSHConfig(config, parsed *sshpass.Config, userExplicit bool) {
 // "ssh ..." is an explicit login override; any other positional arguments are
 // the remote command. Without this distinction, a simple command such as
 // "whoami" would be mistaken for a bare hostname.
-func resolveConfigCommand(config *sshpass.Config, args []string) string {
+func resolveConfigCommand(config *sshpass.Config, args []string) (string, error) {
 	if len(args) == 0 {
-		return ""
+		return "", nil
 	}
 	if args[0] != "ssh" {
-		return sshpass.JoinArgs(args)
+		return sshpass.JoinArgs(args), nil
 	}
-	parsed, command := sshpass.ParseSSHArgs(args)
+	parsed, command, err := sshpass.ParseSSHArgsStrict(args)
+	if err != nil {
+		return "", err
+	}
 	applyParsedSSHConfig(config, parsed, sshpass.SSHArgsUserExplicit(args))
-	return command
+	return command, nil
 }
 
 // Run executes the command-line application.
@@ -253,11 +256,13 @@ func Run() {
 			cliOverride.Retries = *retries
 		case "k":
 			cliOverride.StrictHostKey = *strictHostKey
+			cliOverride.StrictHostKeySet = true
+		case "i":
+			cliOverride.KeyPathSet = true
+		case "proxy":
+			cliOverride.ProxyURLSet = true
 		}
 	})
-	if config != nil {
-		config.MergeConfig(nil, cliOverride)
-	}
 
 	if *webMode {
 		if len(remainingArgs) > 0 {
@@ -404,19 +409,21 @@ func Run() {
 			// sshpass style: ssh user@host [command]
 			// Password/key are optional — ssh-agent auto-detection handles auth
 			// when neither is provided.
-			config, cmdToRun = sshpass.ParseSSHArgs(remainingArgs)
+			parsed, parsedCommand, parseErr := sshpass.ParseSSHArgsStrict(remainingArgs)
+			if parseErr != nil {
+				fatalError("%v", parseErr)
+			}
+			config, cmdToRun = parsed, parsedCommand
 			// if -h flag was used and no user@host found in args, use remaining args as command
 			if config.Host == "" && *host != "" {
 				config.Host = *host
 				cmdToRun = sshpass.JoinArgs(remainingArgs)
 			}
-			config.MergeConfig(nil, cliOverride)
 		} else if *host != "" {
 			// read from command line arguments (including file transfer mode).
 			// Password/key are optional — ssh-agent auto-detection handles auth
 			// when neither is provided.
 			config = sshpass.NewConfig()
-			config.MergeConfig(nil, cliOverride)
 		} else {
 			printUsage()
 			os.Exit(1)
@@ -424,10 +431,18 @@ func Run() {
 	} else if len(remainingArgs) > 0 {
 		// Config files accept either an explicit "ssh [user@host] command"
 		// override or a positional remote command.
-		cmd := resolveConfigCommand(config, remainingArgs)
+		cmd, err := resolveConfigCommand(config, remainingArgs)
+		if err != nil {
+			fatalError("invalid ssh arguments: %v", err)
+		}
 		if cmd != "" {
 			cmdToRun = cmd
 		}
+	}
+	// Command-line overrides are applied last so they keep the documented
+	// highest priority even when config-file mode uses SSH-style overrides.
+	if config != nil {
+		config.MergeConfig(nil, cliOverride)
 	}
 
 	// apply defaults and normalize
@@ -612,7 +627,7 @@ func Run() {
 		}
 		printJSON(r)
 		if exitCode != 0 {
-			os.Exit(exitCode)
+			os.Exit(portableExitCode(exitCode))
 		}
 		return
 	}
@@ -637,6 +652,15 @@ func Run() {
 	}
 }
 
+// portableExitCode maps negative or out-of-range SSH exit statuses to a
+// process exit status accepted consistently by Windows and Unix shells.
+func portableExitCode(exitCode int) int {
+	if exitCode < 1 || exitCode > 255 {
+		return 1
+	}
+	return exitCode
+}
+
 // fatalError prints an error message to stderr and exits with code 1.
 // In JSON mode, it outputs a JSON error result to stdout instead.
 func fatalError(format string, args ...any) {
@@ -651,7 +675,7 @@ func fatalError(format string, args ...any) {
 // printUsage prints the usage.
 func printUsage() {
 	fmt.Println("Usage:")
-	fmt.Println("  win-sshpass [-p <password> | -f <passfile>] ssh [user@host] [command]")
+	fmt.Println("  win-sshpass [-p <password> | -f <passfile>] ssh [--bg] [options] [user@host] [command]")
 	fmt.Println("  win-sshpass [-p <password> | -f <passfile>] scp [-r] [options] [user@host:]path")
 	fmt.Println("  win-sshpass [-p <password> | -f <passfile>] rsync [options] [user@host:]path")
 	fmt.Println("  win-sshpass -i <keypath> ssh [user@host] [command]")
@@ -683,7 +707,6 @@ func printUsage() {
 	fmt.Println("  -L [bind:]port:host:hostport  local port forward (e.g. -L 8080:db:3306)")
 	fmt.Println("  -R [bind:]port:host:hostport  remote port forward (e.g. -R 9090:localhost:8080)")
 	fmt.Println("  -A                 enable ssh-agent forwarding (remote server can use local agent)")
-	fmt.Println("  --bg               start the command detached (for services); redirect its output inside the command")
 	fmt.Println("  -json              output results as JSON (for AI agents and automation)")
 	fmt.Println("  -web               start the local Web SSH console (requires -h or -f)")
 	fmt.Println("  -web-addr <addr>   Web console listen address (default: 127.0.0.1:6326)")
@@ -696,6 +719,7 @@ func printUsage() {
 	fmt.Println("  SSHPASS='pass' win-sshpass -e ssh user@example.com")
 	fmt.Println("  win-sshpass -i ~/.ssh/id_ed25519 ssh user@example.com")
 	fmt.Println("  win-sshpass -p 'pass' ssh --bg user@example.com 'cd /app && ./server > /tmp/server.log 2>&1'")
+	fmt.Println("    (--bg is an ssh command option placed after 'ssh', not a global flag; redirect the command's own output)")
 	fmt.Println("  win-sshpass -p 'pass' scp -r file.txt user@example.com:/tmp/")
 	fmt.Println("  win-sshpass -p 'pass' rsync -avz ./ user@example.com:/backup/")
 	fmt.Println("  win-sshpass -p 'pass' -h example.com -local file1.txt,file2.txt -remote /tmp/")

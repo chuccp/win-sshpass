@@ -57,7 +57,10 @@ func TestApplyParsedSSHConfigNilValues(t *testing.T) {
 func TestResolveConfigCommand(t *testing.T) {
 	t.Run("positional command does not replace host", func(t *testing.T) {
 		config := &sshpass.Config{Host: "configured.example", User: "deploy"}
-		command := resolveConfigCommand(config, []string{"whoami", "--short"})
+		command, err := resolveConfigCommand(config, []string{"whoami", "--short"})
+		if err != nil {
+			t.Fatal(err)
+		}
 		if command != "whoami --short" {
 			t.Errorf("command = %q, want whoami --short", command)
 		}
@@ -68,7 +71,10 @@ func TestResolveConfigCommand(t *testing.T) {
 
 	t.Run("explicit ssh args override target", func(t *testing.T) {
 		config := &sshpass.Config{Host: "configured.example", User: "deploy"}
-		command := resolveConfigCommand(config, []string{"ssh", "-p", "2222", "root@target.example", "uname", "-a"})
+		command, err := resolveConfigCommand(config, []string{"ssh", "-p", "2222", "root@target.example", "uname", "-a"})
+		if err != nil {
+			t.Fatal(err)
+		}
 		if command != "uname -a" {
 			t.Errorf("command = %q, want uname -a", command)
 		}
@@ -79,7 +85,10 @@ func TestResolveConfigCommand(t *testing.T) {
 
 	t.Run("bare ssh host keeps configured user", func(t *testing.T) {
 		config := &sshpass.Config{Host: "configured.example", User: "deploy"}
-		command := resolveConfigCommand(config, []string{"ssh", "-p", "2222", "target.example", "whoami"})
+		command, err := resolveConfigCommand(config, []string{"ssh", "-p", "2222", "target.example", "whoami"})
+		if err != nil {
+			t.Fatal(err)
+		}
 		if command != "whoami" {
 			t.Errorf("command = %q, want whoami", command)
 		}
@@ -286,5 +295,13 @@ func TestCurrentHostname(t *testing.T) {
 	}
 	if got := currentHostname(); got != host {
 		t.Errorf("currentHostname() = %q, want %q", got, host)
+	}
+}
+
+func TestPortableExitCode(t *testing.T) {
+	for code, want := range map[int]int{-1: 1, 0: 1, 1: 1, 7: 7, 255: 255, 256: 1} {
+		if got := portableExitCode(code); got != want {
+			t.Errorf("portableExitCode(%d) = %d, want %d", code, got, want)
+		}
 	}
 }

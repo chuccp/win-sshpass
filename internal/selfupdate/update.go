@@ -51,6 +51,11 @@ const (
 	// minBinarySize rejects a download that is far too small to be the binary,
 	// e.g. an HTML error page saved by a captive portal.
 	minBinarySize = 16 << 10
+	// maxDownloadSize bounds a release archive download independently of
+	// server-provided Content-Length.
+	maxDownloadSize = 300 << 20
+	// maxArchiveExpandedSize bounds decompressed bytes inspected from a tar.gz.
+	maxArchiveExpandedSize = 320 << 20
 )
 
 // downloadStallTimeout aborts a transfer that stops delivering bytes, which is
@@ -189,7 +194,8 @@ func SelfUpdateWithVersion(opts UpdateOptions, currentVersion string) (*UpdateRe
 		TargetPath:      target,
 		ReleaseURL:      release.HTMLURL,
 	}
-	if opts.CheckOnly || (!result.UpdateAvailable && !opts.Force) {
+	force := opts.Force || opts.Version != ""
+	if opts.CheckOnly || (!result.UpdateAvailable && !force) {
 		return result, nil
 	}
 
@@ -229,8 +235,12 @@ func SelfUpdateWithVersion(opts UpdateOptions, currentVersion string) (*UpdateRe
 	} else {
 		opts.Logf("downloading %s", asset.Name)
 	}
-	if _, err := DownloadFile(asset.URL, archivePath, "Downloading "+asset.Name, opts.Client, opts.Progress); err != nil {
+	downloaded, err := DownloadFile(asset.URL, archivePath, "Downloading "+asset.Name, opts.Client, opts.Progress)
+	if err != nil {
 		return nil, err
+	}
+	if asset.Size > 0 && downloaded != asset.Size {
+		return nil, fmt.Errorf("downloaded release asset size mismatch: got %d bytes, expected %d", downloaded, asset.Size)
 	}
 
 	if err := ExtractBinary(archivePath, stagedPath); err != nil {
@@ -453,7 +463,17 @@ func releaseFromWeb(repo, tag string, client *http.Client) (*ReleaseInfo, error)
 	assets := make([]ReleaseAsset, 0, 2)
 	for _, suffix := range assetSuffixes(runtime.GOOS, runtime.GOARCH) {
 		name := "win-sshpass-" + tag + suffix
-		assets = append(assets, ReleaseAsset{Name: name, URL: downloadBase + "/" + name})
+		assetURL := downloadBase + "/" + name
+		exists, err := webAssetExists(assetURL, client)
+		if err != nil {
+			return nil, err
+		}
+		if exists {
+			assets = append(assets, ReleaseAsset{Name: name, URL: assetURL})
+		}
+	}
+	if len(assets) == 0 {
+		return nil, fmt.Errorf("release %s has no downloadable asset for %s/%s", tag, runtime.GOOS, runtime.GOARCH)
 	}
 
 	return &ReleaseInfo{
@@ -461,6 +481,31 @@ func releaseFromWeb(repo, tag string, client *http.Client) (*ReleaseInfo, error)
 		HTMLURL: githubWebBase + "/" + repo + "/releases/tag/" + url.PathEscape(tag),
 		Assets:  assets,
 	}, nil
+}
+
+// webAssetExists checks the tag-derived asset URL before trusting the
+// github.com route. A release can omit one platform's archive; falling back to
+// the API then yields the authoritative asset list (or a precise missing-asset
+// error).
+func webAssetExists(assetURL string, client *http.Client) (bool, error) {
+	req, err := http.NewRequest(http.MethodHead, assetURL, nil)
+	if err != nil {
+		return false, err
+	}
+	req.Header.Set("User-Agent", "win-sshpass/"+Version)
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, fmt.Errorf("cannot reach release asset: %w", err)
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK, http.StatusPartialContent:
+		return true, nil
+	case http.StatusNotFound:
+		return false, nil
+	default:
+		return false, fmt.Errorf("release asset check returned %s", resp.Status)
+	}
 }
 
 // resolveLatestTag asks github.com which release is current: /releases/latest
@@ -734,6 +779,10 @@ func DownloadFile(url, destPath, description string, client *http.Client, progre
 				return written, fmt.Errorf("cannot write %s: %w", destPath, writeErr)
 			}
 			written += int64(n)
+			if written > maxDownloadSize {
+				f.Close()
+				return written, fmt.Errorf("download exceeds the maximum size of %s", humanBytes(maxDownloadSize))
+			}
 			watchdog.Reset(downloadStallTimeout)
 			if progress != nil {
 				progress(description, written, total)
@@ -754,6 +803,10 @@ func DownloadFile(url, destPath, description string, client *http.Client, progre
 		}
 	}
 
+	if resp.ContentLength >= 0 && written != resp.ContentLength {
+		f.Close()
+		return written, fmt.Errorf("download incomplete: received %d bytes, expected %d", written, resp.ContentLength)
+	}
 	if err := f.Close(); err != nil {
 		return written, fmt.Errorf("cannot write %s: %w", destPath, err)
 	}
@@ -808,19 +861,32 @@ func extractFromTarGz(archivePath, destPath string) error {
 	}
 	defer gz.Close()
 
-	tr := tar.NewReader(gz)
+	limited := &archiveReadCounter{r: io.LimitReader(gz, maxArchiveExpandedSize+1)}
+	tr := tar.NewReader(limited)
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
+			if limited.n > maxArchiveExpandedSize {
+				return fmt.Errorf("the archive expands beyond the limit of %s", humanBytes(maxArchiveExpandedSize))
+			}
 			return fmt.Errorf("cannot read %s: %w", filepath.Base(archivePath), err)
 		}
 		if hdr.Typeflag != tar.TypeReg || !isExecutableEntry(hdr.Name) {
 			continue
 		}
-		return writeExecutable(tr, destPath)
+		if err := writeExecutable(tr, destPath); err != nil {
+			if limited.n > maxArchiveExpandedSize {
+				return fmt.Errorf("the archive expands beyond the limit of %s", humanBytes(maxArchiveExpandedSize))
+			}
+			return err
+		}
+		if limited.n > maxArchiveExpandedSize {
+			return fmt.Errorf("the archive expands beyond the limit of %s", humanBytes(maxArchiveExpandedSize))
+		}
+		return nil
 	}
 	return fmt.Errorf("the archive does not contain %s", executableName())
 }
@@ -851,7 +917,7 @@ func writeExecutable(r io.Reader, destPath string) error {
 // executable, regardless of the directory it sits in.
 func isExecutableEntry(name string) bool {
 	base := filepath.Base(strings.ReplaceAll(name, `\`, "/"))
-	return strings.EqualFold(base, "win-sshpass") || strings.EqualFold(base, "win-sshpass.exe")
+	return strings.EqualFold(base, executableName())
 }
 
 // executableName is the file name of the executable inside release archives.
@@ -893,21 +959,39 @@ func verifyBinary(path string) error {
 // hasExecutableMagic reports whether b starts with a known executable header:
 // PE ("MZ") on Windows, ELF on Linux, or one of the Mach-O variants on macOS.
 func hasExecutableMagic(b [4]byte) bool {
-	switch {
-	case b[0] == 'M' && b[1] == 'Z': // PE / DOS
-		return true
-	case b[0] == 0x7f && b[1] == 'E' && b[2] == 'L' && b[3] == 'F': // ELF
-		return true
-	case b[0] == 0xfe && b[1] == 0xed && b[2] == 0xfa: // Mach-O, big-endian
-		return true
-	case b[0] == 0xcf && b[1] == 0xfa && b[2] == 0xed && b[3] == 0xfe: // Mach-O 64-bit
-		return true
-	case b[0] == 0xce && b[1] == 0xfa && b[2] == 0xed && b[3] == 0xfe: // Mach-O 32-bit
-		return true
-	case b[0] == 0xca && b[1] == 0xfe && b[2] == 0xba && b[3] == 0xbe: // Mach-O universal
-		return true
+	switch runtime.GOOS {
+	case "windows":
+		return b[0] == 'M' && b[1] == 'Z'
+	case "linux":
+		return b[0] == 0x7f && b[1] == 'E' && b[2] == 'L' && b[3] == 'F'
+	case "darwin":
+		switch {
+		case b[0] == 'M' && b[1] == 'Z': // PE / DOS
+			return false
+		case b[0] == 0x7f && b[1] == 'E' && b[2] == 'L' && b[3] == 'F': // ELF
+			return false
+		case b[0] == 0xfe && b[1] == 0xed && b[2] == 0xfa: // Mach-O, big-endian
+			return true
+		case b[0] == 0xcf && b[1] == 0xfa && b[2] == 0xed && b[3] == 0xfe: // Mach-O 64-bit
+			return true
+		case b[0] == 0xce && b[1] == 0xfa && b[2] == 0xed && b[3] == 0xfe: // Mach-O 32-bit
+			return true
+		case b[0] == 0xca && b[1] == 0xfe && b[2] == 0xba && b[3] == 0xbe: // Mach-O universal
+			return true
+		}
 	}
 	return false
+}
+
+type archiveReadCounter struct {
+	r io.Reader
+	n int64
+}
+
+func (c *archiveReadCounter) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
 }
 
 // defaultUpdateClient returns the HTTP client used when the caller does not

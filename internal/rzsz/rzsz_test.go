@@ -837,3 +837,66 @@ func TestRZMissingLocalFileFailsFast(t *testing.T) {
 		t.Errorf("stdout = %q, want no upload attempt", stdout.String())
 	}
 }
+
+func TestExtractCommandFromNotFoundParsesQuotedArguments(t *testing.T) {
+	cmd, args := extractCommandFromNotFound([]byte(
+		"sz \"/tmp/report final.pdf\" \"C:\\Users\\a b\\out.txt\"\r\n-bash: sz: command not found\r\n",
+	))
+	if cmd != "sz" {
+		t.Fatalf("cmd = %q, want sz", cmd)
+	}
+	want := []string{"/tmp/report final.pdf", `C:\Users\a b\out.txt`}
+	if len(args) != len(want) {
+		t.Fatalf("args = %q, want %q", args, want)
+	}
+	for i := range want {
+		if args[i] != want[i] {
+			t.Errorf("args[%d] = %q, want %q", i, args[i], want[i])
+		}
+	}
+}
+
+func TestSZDefaultExistingFileRequiresConfirmation(t *testing.T) {
+	client, remoteRoot := newTestSFTPClient(t)
+	if err := os.WriteFile(filepath.Join(remoteRoot, "report.txt"), []byte("NEW-CONTENT"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stdinR, stdinW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdinR.Close()
+	// Accept the default path, then decline the overwrite prompt.
+	if _, err := stdinW.WriteString("\nn\n"); err != nil {
+		t.Fatal(err)
+	}
+	stdinW.Close()
+
+	work := t.TempDir()
+	t.Chdir(work)
+	localPath := filepath.Join(work, "report.txt")
+	if err := os.WriteFile(localPath, []byte("ORIGINAL"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	monitor := &Monitor{
+		transfer: transfer.New(client, nil, nil, false),
+		stdin:    stdinR,
+		selector: &pathSelector{},
+		stdout:   &stdout,
+		stderr:   &stderr,
+		logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	monitor.handleSZ("report.txt", "")
+
+	if !strings.Contains(stdout.String(), "already exists. Overwrite? [y/N]:") {
+		t.Errorf("stdout = %q, want overwrite prompt", stdout.String())
+	}
+	content, err := os.ReadFile(localPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != "ORIGINAL" {
+		t.Errorf("declined overwrite changed local file to %q", content)
+	}
+}

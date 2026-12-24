@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -43,7 +44,13 @@ func runKeygen(args []string, gf keygenGlobalFlags) {
 	comment := fs.String("comment", gf.comment, "public key comment")
 	outPath := fs.String("out", gf.outPath, "output path for private key")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
 		os.Exit(2)
+	}
+	if fs.NArg() > 0 {
+		fatalError("unexpected argument %q for keygen", fs.Arg(0))
 	}
 
 	jsonSetCommand(fmt.Sprintf("keygen -algo %s -out %s", *algo, *outPath))
@@ -70,6 +77,7 @@ func runKeygen(args []string, gf keygenGlobalFlags) {
 	if actualPath == "" {
 		actualPath = sshpass.DefaultKeyPath(algoVal)
 	}
+	actualPath = sshpass.ExpandHomePath(actualPath)
 
 	// save to disk
 	if err := sshpass.SaveKeyPair(pair, actualPath); err != nil {

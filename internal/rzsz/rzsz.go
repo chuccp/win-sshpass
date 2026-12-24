@@ -244,12 +244,12 @@ type outputWriter struct {
 }
 
 func (w *outputWriter) Write(p []byte) (int, error) {
+	// Track queries before the terminal sees them so a fast reply cannot arrive
+	// before the query is recorded (it would be dropped as unknown input).
+	w.countCursorQueries(p)
+
 	// Always pass output through immediately
 	n, err := w.out.Write(p)
-
-	// Track cursor-position queries so their replies can be recognized on the
-	// input side (see noteCPReply).
-	w.countCursorQueries(p)
 
 	// Check a small tail as well as the new chunk so a not-found marker split
 	// across SSH output reads is still detected.
@@ -463,7 +463,7 @@ func extractCommandFromNotFound(buf []byte) (string, []string) {
 	echoedLine := strings.TrimRight(s[prevLineStart:prevLineEnd], "\r")
 
 	// Parse args from the echoed line
-	fields := strings.Fields(cleanArg(echoedLine))
+	fields := splitShellArgs(cleanArg(echoedLine))
 	commandIndex := -1
 	for i, f := range fields {
 		if f != cmd {
@@ -643,7 +643,7 @@ func (m *Monitor) capturedRzszCommand() (string, []string) {
 	m.inputMu.Lock()
 	line := m.lastCommand
 	m.inputMu.Unlock()
-	fields := strings.Fields(line)
+	fields := splitShellArgs(cleanArg(line))
 	if len(fields) == 0 {
 		return "", nil
 	}
@@ -656,13 +656,71 @@ func (m *Monitor) capturedRzszCommand() (string, []string) {
 }
 
 func argsFromCommandLine(line, command string) []string {
-	fields := strings.Fields(line)
+	fields := splitShellArgs(cleanArg(line))
 	for i, field := range fields {
 		if field == command {
 			return fields[i+1:]
 		}
 	}
 	return nil
+}
+
+// splitShellArgs parses the common POSIX shell quoting forms found in echoed
+// command lines. It preserves spaces in quoted paths and backslashes inside
+// double-quoted Windows paths while removing the quotes themselves.
+func splitShellArgs(line string) []string {
+	var args []string
+	var current strings.Builder
+	inWord := false
+	var quote byte
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+				inWord = true
+				continue
+			}
+			if quote == '"' && c == '\\' && i+1 < len(line) {
+				next := line[i+1]
+				if next == '\\' || next == '"' || next == '$' || next == '`' || next == '\n' {
+					i++
+					current.WriteByte(next)
+					inWord = true
+					continue
+				}
+			}
+			current.WriteByte(c)
+			inWord = true
+			continue
+		}
+		switch c {
+		case '\\':
+			if i+1 < len(line) {
+				i++
+				current.WriteByte(line[i])
+			} else {
+				current.WriteByte(c)
+			}
+			inWord = true
+		case '\'', '"':
+			quote = c
+			inWord = true
+		case ' ', '\t', '\r', '\n':
+			if inWord {
+				args = append(args, current.String())
+				current.Reset()
+				inWord = false
+			}
+		default:
+			current.WriteByte(c)
+			inWord = true
+		}
+	}
+	if inWord {
+		args = append(args, current.String())
+	}
+	return args
 }
 
 // sanitizeArgs cleans command arguments recovered from terminal output.
@@ -843,6 +901,7 @@ func (m *Monitor) handleSZ(remotePath, localPath string) {
 		return
 	}
 
+	confirmedByDialog := false
 	if localPath == "" && m.selector != nil {
 		m.ensureRestored()
 		defaultName := downloadName(remotePath)
@@ -852,6 +911,7 @@ func (m *Monitor) handleSZ(remotePath, localPath string) {
 			localPath = defaultName
 		} else if saved != "" {
 			localPath = saved
+			confirmedByDialog = true
 		} else {
 			// No dialog available (Linux) or the user declined it: fall back
 			// to a stdin prompt, offering the derived name as the default.
@@ -870,6 +930,16 @@ func (m *Monitor) handleSZ(remotePath, localPath string) {
 	localPath = strings.TrimRight(strings.TrimSpace(localPath), ". ")
 	if localPath == "" {
 		localPath = downloadName(remotePath)
+	}
+	if !confirmedByDialog {
+		if _, err := os.Stat(localPath); err == nil {
+			fmt.Fprintf(m.stdout, "Local file %s already exists. Overwrite? [y/N]: ", localPath)
+			answer := strings.ToLower(strings.TrimSpace(m.readLine()))
+			if answer != "y" && answer != "yes" {
+				fmt.Fprintln(m.stdout, "Download cancelled")
+				return
+			}
+		}
 	}
 
 	fmt.Fprintf(m.stdout, "Downloading %s -> %s...\n", remotePath, localPath)

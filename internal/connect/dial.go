@@ -1,6 +1,7 @@
 package connect
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"net"
@@ -39,7 +40,7 @@ func DialWithLogger(cfg *config.Config, logger *slog.Logger) (*ssh.Client, error
 
 	// use private key authentication first
 	if cfg.KeyPath != "" {
-		key, err := os.ReadFile(cfg.KeyPath)
+		key, err := os.ReadFile(config.ExpandHomePath(cfg.KeyPath))
 		if err != nil {
 			return nil, fmt.Errorf("failed to read private key: %w", err)
 		}
@@ -155,24 +156,33 @@ func DialWithLogger(cfg *config.Config, logger *slog.Logger) (*ssh.Client, error
 // is non-empty, the TCP connection is tunneled through the specified proxy
 // (SOCKS4/5 or HTTP CONNECT) before the SSH handshake begins.
 func dialAndHandshake(address string, sshConfig *ssh.ClientConfig, connectTimeout int, proxyURL string) (*ssh.Client, error) {
+	var deadline time.Time
+	if connectTimeout > 0 {
+		deadline = time.Now().Add(time.Duration(connectTimeout) * time.Second)
+	}
 	var conn net.Conn
 	var err error
 	if proxyURL != "" {
-		conn, err = proxyDial(proxyURL, address, connectTimeout)
+		conn, err = proxyDialDeadline(proxyURL, address, deadline)
 	} else {
-		var dialer net.Dialer
-		if connectTimeout > 0 {
-			dialer.Timeout = time.Duration(connectTimeout) * time.Second
+		ctx := context.Background()
+		if !deadline.IsZero() {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithDeadline(ctx, deadline)
+			defer cancel()
 		}
-		conn, err = dialer.Dial("tcp", address)
+		var dialer net.Dialer
+		conn, err = dialer.DialContext(ctx, "tcp", address)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("connection failed: %w", err)
 	}
 
-	// set handshake deadline using ConnectTimeout, then clear after handshake
-	if connectTimeout > 0 {
-		conn.SetDeadline(time.Now().Add(time.Duration(connectTimeout) * time.Second))
+	// Use the one deadline computed for the entire attempt (DNS, proxy
+	// negotiation, TCP connect, and SSH handshake), then clear it for the
+	// long-lived session.
+	if !deadline.IsZero() {
+		conn.SetDeadline(deadline)
 	}
 	sshConn, chans, reqs, err := ssh.NewClientConn(conn, address, sshConfig)
 	if err != nil {

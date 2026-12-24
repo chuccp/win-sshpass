@@ -20,6 +20,8 @@ const (
 	// beyond the limit is counted but not retained, preventing an async
 	// command from growing the Web process without bound.
 	mcpCommandOutputLimit = 1 << 20
+	// maxMCPCommandJobs bounds retained command history per Web session.
+	maxMCPCommandJobs = 100
 )
 
 // webCommand is a command already started on the remote host. Wait blocks
@@ -242,6 +244,21 @@ func (s *webSession) addCommandJob(job *mcpCommandJob) {
 		s.commandJobs = make(map[string]*mcpCommandJob)
 	}
 	s.commandJobs[job.id] = job
+	s.commandOrder = append(s.commandOrder, job)
+	for len(s.commandOrder) > maxMCPCommandJobs {
+		victim := -1
+		for i, candidate := range s.commandOrder {
+			if !candidate.isRunning() {
+				victim = i
+				break
+			}
+		}
+		if victim < 0 {
+			break
+		}
+		delete(s.commandJobs, s.commandOrder[victim].id)
+		s.commandOrder = append(s.commandOrder[:victim], s.commandOrder[victim+1:]...)
+	}
 }
 
 func (s *webSession) commandJob(id string) *mcpCommandJob {

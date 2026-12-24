@@ -192,14 +192,37 @@ func SaveKeyPair(pair *KeyPair, privateKeyPath string) error {
 		}
 		return fmt.Errorf("failed to close private key: %w", err)
 	}
+	if err := restrictPrivateKeyPermissions(privateKeyPath); err != nil {
+		if removeErr := os.Remove(privateKeyPath); removeErr != nil {
+			return fmt.Errorf("failed to restrict private key permissions: %w (also failed to remove private key: %v)", err, removeErr)
+		}
+		return fmt.Errorf("failed to restrict private key permissions: %w", err)
+	}
 
-	// write public key (.pub, 0644)
+	// Write the public key exclusively as well: an existing .pub must not be
+	// silently overwritten just because the private key path happened to be new.
 	pubPath := privateKeyPath + ".pub"
-	if err := os.WriteFile(pubPath, pair.PublicKey, 0644); err != nil {
+	pubFile, err := os.OpenFile(pubPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+	if err != nil {
 		if removeErr := os.Remove(privateKeyPath); removeErr != nil {
 			return fmt.Errorf("failed to write public key: %w (also failed to remove private key: %v)", err, removeErr)
 		}
 		return fmt.Errorf("failed to write public key: %w", err)
+	}
+	if _, err := pubFile.Write(pair.PublicKey); err != nil {
+		_ = pubFile.Close()
+		_ = os.Remove(pubPath)
+		if removeErr := os.Remove(privateKeyPath); removeErr != nil {
+			return fmt.Errorf("failed to write public key: %w (also failed to remove private key: %v)", err, removeErr)
+		}
+		return fmt.Errorf("failed to write public key: %w", err)
+	}
+	if err := pubFile.Close(); err != nil {
+		_ = os.Remove(pubPath)
+		if removeErr := os.Remove(privateKeyPath); removeErr != nil {
+			return fmt.Errorf("failed to close public key: %w (also failed to remove private key: %v)", err, removeErr)
+		}
+		return fmt.Errorf("failed to close public key: %w", err)
 	}
 
 	return nil

@@ -28,6 +28,14 @@ import (
 // timeout is the dial timeout in seconds (0 = no limit). Authentication
 // credentials are taken from the URL userinfo.
 func proxyDial(proxyURL, address string, timeout int) (net.Conn, error) {
+	var deadline time.Time
+	if timeout > 0 {
+		deadline = time.Now().Add(time.Duration(timeout) * time.Second)
+	}
+	return proxyDialDeadline(proxyURL, address, deadline)
+}
+
+func proxyDialDeadline(proxyURL, address string, deadline time.Time) (net.Conn, error) {
 	u, err := url.Parse(proxyURL)
 	if err != nil {
 		return nil, fmt.Errorf("invalid proxy URL: %w", err)
@@ -42,9 +50,9 @@ func proxyDial(proxyURL, address string, timeout int) (net.Conn, error) {
 	scheme := strings.ToLower(u.Scheme)
 	switch scheme {
 	case "socks5", "socks5h", "socks4":
-		return socksDial(u, address, timeout)
+		return socksDialDeadline(u, address, deadline)
 	case "http", "https":
-		return httpConnectDial(u, scheme, address, timeout)
+		return httpConnectDialDeadline(u, scheme, address, deadline)
 	default:
 		return nil, fmt.Errorf("unsupported proxy scheme %q (use socks5, socks5h, socks4, http, or https)", scheme)
 	}
@@ -68,21 +76,21 @@ func validateProxyTarget(address string) error {
 // socksDial handles SOCKS4/SOCKS5 proxies. SOCKS5 uses golang.org/x/net/proxy;
 // SOCKS4 is implemented inline (the protocol is trivial and x/net/proxy has
 // no SOCKS4 support).
-func socksDial(u *url.URL, address string, timeout int) (net.Conn, error) {
+func socksDialDeadline(u *url.URL, address string, deadline time.Time) (net.Conn, error) {
 	scheme := strings.ToLower(u.Scheme)
 	proxyAddr := socksProxyAddress(u)
 
 	if scheme == "socks4" {
-		return socks4Dial(proxyAddr, u, address, timeout)
+		return socks4DialDeadline(proxyAddr, u, address, deadline)
 	}
 	if scheme == "socks5" {
-		resolved, err := resolveSOCKS5Address(address, timeout)
+		resolved, err := resolveSOCKS5AddressDeadline(address, deadline)
 		if err != nil {
 			return nil, err
 		}
 		address = resolved
 	}
-	return socks5Dial(proxyAddr, u, address, timeout)
+	return socks5DialDeadline(proxyAddr, u, address, deadline)
 }
 
 func socksProxyAddress(u *url.URL) string {
@@ -96,7 +104,7 @@ func socksProxyAddress(u *url.URL) string {
 // resolveSOCKS5Address mirrors the conventional distinction between socks5
 // and socks5h: socks5 resolves the destination locally, while socks5h sends
 // the hostname to the proxy.
-func resolveSOCKS5Address(address string, timeout int) (string, error) {
+func resolveSOCKS5AddressDeadline(address string, deadline time.Time) (string, error) {
 	host, port, err := net.SplitHostPort(address)
 	if err != nil {
 		return "", fmt.Errorf("invalid SOCKS5 target address %q: %w", address, err)
@@ -106,9 +114,9 @@ func resolveSOCKS5Address(address string, timeout int) (string, error) {
 	}
 
 	ctx := context.Background()
-	if timeout > 0 {
+	if !deadline.IsZero() {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
+		ctx, cancel = context.WithDeadline(ctx, deadline)
 		defer cancel()
 	}
 	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
@@ -137,7 +145,7 @@ func resolveSOCKS5Address(address string, timeout int) (string, error) {
 // DialContext (the *socks.Dialer from proxy.SOCKS5 implements
 // proxy.ContextDialer). This properly cancels in-flight TCP dials and SOCKS5
 // handshakes on timeout — no goroutine or connection leaks.
-func socks5Dial(proxyAddr string, u *url.URL, address string, timeout int) (net.Conn, error) {
+func socks5DialDeadline(proxyAddr string, u *url.URL, address string, deadline time.Time) (net.Conn, error) {
 	var forward proxy.Dialer = &net.Dialer{}
 
 	var auth *proxy.Auth
@@ -152,7 +160,7 @@ func socks5Dial(proxyAddr string, u *url.URL, address string, timeout int) (net.
 		return nil, fmt.Errorf("failed to create SOCKS5 dialer: %w", err)
 	}
 
-	if timeout <= 0 {
+	if deadline.IsZero() {
 		conn, err := dialer.Dial("tcp", address)
 		if err != nil {
 			return nil, fmt.Errorf("SOCKS5 proxy connection failed: %w", err)
@@ -165,7 +173,7 @@ func socks5Dial(proxyAddr string, u *url.URL, address string, timeout int) (net.
 	// elapses. The *socks.Dialer implements proxy.ContextDialer, which sets
 	// connection deadlines from the context and aborts in-flight I/O on
 	// cancellation — no goroutine or connection leaks.
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout)*time.Second)
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
 
 	// Prefer DialContext (always available from proxy.SOCKS5's *socks.Dialer).
@@ -176,14 +184,15 @@ func socks5Dial(proxyAddr string, u *url.URL, address string, timeout int) (net.
 			// deadline, so the I/O may fail with "i/o timeout" before the
 			// context is marked as expired. Check both conditions.
 			if ctx.Err() == context.DeadlineExceeded {
-				return nil, fmt.Errorf("SOCKS5 proxy connection timed out after %ds", timeout)
+				return nil, fmt.Errorf("SOCKS5 proxy connection timed out")
 			}
 			var netErr net.Error
 			if errors.As(err, &netErr) && netErr.Timeout() {
-				return nil, fmt.Errorf("SOCKS5 proxy connection timed out after %ds", timeout)
+				return nil, fmt.Errorf("SOCKS5 proxy connection timed out")
 			}
 			return nil, fmt.Errorf("SOCKS5 proxy connection failed: %w", err)
 		}
+		conn.SetDeadline(time.Time{})
 		return conn, nil
 	}
 
@@ -207,23 +216,29 @@ func socks5Dial(proxyAddr string, u *url.URL, address string, timeout int) (net.
 		}
 		return conn, nil
 	case <-ctx.Done():
-		return nil, fmt.Errorf("SOCKS5 proxy connection timed out after %ds", timeout)
+		return nil, fmt.Errorf("SOCKS5 proxy connection timed out")
 	}
 }
 
 // socks4Dial implements the SOCKS4/SOCKS4A CONNECT command. When the target
 // host is not an IP literal, SOCKS4A is used (host name sent to the proxy).
-func socks4Dial(proxyAddr string, u *url.URL, address string, timeout int) (net.Conn, error) {
+func socks4DialDeadline(proxyAddr string, u *url.URL, address string, deadline time.Time) (net.Conn, error) {
 	var d net.Dialer
-	if timeout > 0 {
-		d.Timeout = time.Duration(timeout) * time.Second
+	ctx := context.Background()
+	if !deadline.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
 	}
-	conn, err := d.Dial("tcp", proxyAddr)
+	conn, err := d.DialContext(ctx, "tcp", proxyAddr)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, fmt.Errorf("SOCKS4 proxy connection timed out: %w", err)
+		}
 		return nil, fmt.Errorf("failed to connect to SOCKS4 proxy %s: %w", proxyAddr, err)
 	}
-	if timeout > 0 {
-		conn.SetDeadline(time.Now().Add(time.Duration(timeout) * time.Second))
+	if !deadline.IsZero() {
+		conn.SetDeadline(deadline)
 	}
 
 	host, portStr, err := net.SplitHostPort(address)
@@ -294,6 +309,14 @@ func socks4Dial(proxyAddr string, u *url.URL, address string, timeout int) (net.
 // httpConnectDial handles HTTP/HTTPS CONNECT proxies. For https it wraps the
 // underlying TCP connection to the proxy in TLS before issuing CONNECT.
 func httpConnectDial(u *url.URL, scheme, address string, timeout int) (net.Conn, error) {
+	var deadline time.Time
+	if timeout > 0 {
+		deadline = time.Now().Add(time.Duration(timeout) * time.Second)
+	}
+	return httpConnectDialDeadline(u, scheme, address, deadline)
+}
+
+func httpConnectDialDeadline(u *url.URL, scheme, address string, deadline time.Time) (net.Conn, error) {
 	proxyHost := u.Hostname()
 	proxyPort := u.Port()
 	if proxyPort == "" {
@@ -306,22 +329,28 @@ func httpConnectDial(u *url.URL, scheme, address string, timeout int) (net.Conn,
 	proxyAddr := net.JoinHostPort(proxyHost, proxyPort)
 
 	var d net.Dialer
-	if timeout > 0 {
-		d.Timeout = time.Duration(timeout) * time.Second
+	ctx := context.Background()
+	if !deadline.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
 	}
 
-	conn, err := d.Dial("tcp", proxyAddr)
+	conn, err := d.DialContext(ctx, "tcp", proxyAddr)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, fmt.Errorf("HTTP proxy connection timed out: %w", err)
+		}
 		return nil, fmt.Errorf("failed to connect to HTTP proxy %s: %w", proxyAddr, err)
 	}
-	if timeout > 0 {
-		conn.SetDeadline(time.Now().Add(time.Duration(timeout) * time.Second))
+	if !deadline.IsZero() {
+		conn.SetDeadline(deadline)
 	}
 
 	// For https proxies, wrap the connection in TLS before sending CONNECT.
 	if scheme == "https" {
 		tlsConn := tls.Client(conn, &tls.Config{ServerName: proxyHost})
-		if err := tlsConn.Handshake(); err != nil {
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			conn.Close()
 			return nil, fmt.Errorf("TLS handshake with proxy failed: %w", err)
 		}

@@ -44,5 +44,8 @@ func DefaultKeyPath(algo KeyAlgorithm) string { return keygen.DefaultKeyPath(alg
 
 // DeployPublicKey installs a public key on a remote host.
 func DeployPublicKey(client *Client, publicKey []byte) error {
+	if client == nil {
+		return keygen.DeployPublicKey(nil, publicKey)
+	}
 	return keygen.DeployPublicKey(client, publicKey)
 }

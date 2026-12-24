@@ -4,26 +4,30 @@ import (
 	"bufio"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
 
 // Config represents SSH connection configuration.
 type Config struct {
-	Host           string
-	User           string
-	Password       string
-	PasswordSet    bool // password was explicitly provided; an empty Password is then a valid credential
-	Port           string
-	KeyPath        string // private key file path
-	StrictHostKey  bool   // whether to verify host key
-	Timeout        int    // total operation deadline in seconds, 0 = no limit
-	ConnectTimeout int    // TCP connection timeout in seconds
-	Retries        int    // total connection attempts (default 1 = single attempt, no retry)
-	ProxyURL       string // optional proxy URL (socks5://, socks5h://, socks4://, http://, https://)
-	UseAgent       bool   // use ssh-agent for authentication
-	AgentForward   bool   // enable ssh-agent forwarding to remote server
-	Background     bool   // run the command detached from the session (--bg)
+	Host             string
+	User             string
+	Password         string
+	PasswordSet      bool // password was explicitly provided; an empty Password is then a valid credential
+	Port             string
+	KeyPath          string // private key file path
+	KeyPathSet       bool   // KeyPath was explicitly provided (an empty value clears it)
+	StrictHostKey    bool   // whether to verify host key
+	StrictHostKeySet bool   // StrictHostKey was explicitly provided (false overrides true)
+	Timeout          int    // total operation deadline in seconds, 0 = no limit
+	ConnectTimeout   int    // TCP connection timeout in seconds
+	Retries          int    // total connection attempts (default 1 = single attempt, no retry)
+	ProxyURL         string // optional proxy URL (socks5://, socks5h://, socks4://, http://, https://)
+	ProxyURLSet      bool   // ProxyURL was explicitly provided (an empty value clears it)
+	UseAgent         bool   // use ssh-agent for authentication
+	AgentForward     bool   // enable ssh-agent forwarding to remote server
+	Background       bool   // run the command detached from the session (--bg)
 }
 
 // NewConfig creates a Config with default values.
@@ -120,8 +124,9 @@ func (dst *Config) MergeFrom(src *Config) {
 		dst.Password = src.Password
 		dst.PasswordSet = true
 	}
-	if src.KeyPath != "" {
+	if src.KeyPathSet || src.KeyPath != "" {
 		dst.KeyPath = src.KeyPath
+		dst.KeyPathSet = true
 	}
 	if src.User != "" {
 		dst.User = src.User
@@ -141,11 +146,15 @@ func (dst *Config) MergeFrom(src *Config) {
 	if src.Retries >= 0 {
 		dst.Retries = src.Retries
 	}
-	if src.StrictHostKey {
+	if src.StrictHostKeySet {
+		dst.StrictHostKey = src.StrictHostKey
+		dst.StrictHostKeySet = true
+	} else if src.StrictHostKey {
 		dst.StrictHostKey = true
 	}
-	if src.ProxyURL != "" {
+	if src.ProxyURLSet || src.ProxyURL != "" {
 		dst.ProxyURL = src.ProxyURL
+		dst.ProxyURLSet = true
 	}
 	if src.UseAgent {
 		dst.UseAgent = true
@@ -220,6 +229,7 @@ func LoadConfig(filename string) (*Config, error) {
 	config := NewConfig()
 	hasKeys := false
 	lineNumber := 0
+	var parseIssues []string
 
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
@@ -231,6 +241,7 @@ func LoadConfig(filename string) (*Config, error) {
 
 		parts := strings.SplitN(line, ":", 2)
 		if len(parts) != 2 {
+			parseIssues = append(parseIssues, fmt.Sprintf("line %d: expected 'key: value'", lineNumber))
 			continue
 		}
 		key := strings.ToLower(strings.TrimSpace(parts[0]))
@@ -245,6 +256,7 @@ func LoadConfig(filename string) (*Config, error) {
 			hasKeys = true
 		case "password":
 			config.Password = value
+			config.PasswordSet = true
 			hasKeys = true
 		case "port":
 			config.Port = value
@@ -290,6 +302,8 @@ func LoadConfig(filename string) (*Config, error) {
 			}
 			config.Background = parsed
 			hasKeys = true
+		default:
+			parseIssues = append(parseIssues, fmt.Sprintf("line %d: unknown config key %q", lineNumber, key))
 		}
 	}
 
@@ -299,6 +313,9 @@ func LoadConfig(filename string) (*Config, error) {
 
 	if !hasKeys {
 		return nil, ErrNotConfigFile
+	}
+	if len(parseIssues) > 0 {
+		return nil, fmt.Errorf("invalid config file: %s", strings.Join(parseIssues, "; "))
 	}
 
 	if config.Host == "" {
@@ -341,4 +358,20 @@ func readPasswordFile(filename string) (string, error) {
 // GetEnvPassword returns the password from the SSHPASS environment variable.
 func GetEnvPassword() string {
 	return os.Getenv("SSHPASS")
+}
+
+// ExpandHomePath expands a leading "~/" or "~\\" using the current user's home
+// directory. Windows shells do not expand tilde for native executables.
+func ExpandHomePath(p string) string {
+	if p != "~" && !strings.HasPrefix(p, "~/") && !strings.HasPrefix(p, `~\`) {
+		return p
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return p
+	}
+	if p == "~" {
+		return home
+	}
+	return filepath.Join(home, p[2:])
 }

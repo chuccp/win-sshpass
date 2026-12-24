@@ -125,6 +125,12 @@ func (a *webApp) handleTerminal(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "interactive terminal is unavailable for this connection", http.StatusNotImplemented)
 		return
 	}
+	sessionID := webSessionCookie(r)
+	if sessionID != "" {
+		done := make(chan struct{})
+		go a.keepSessionAlive(sessionID, done)
+		defer close(done)
+	}
 
 	websocket.Handler(func(conn *websocket.Conn) {
 		writer := &webSocketWriter{conn: conn}

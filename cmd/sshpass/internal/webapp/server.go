@@ -27,6 +27,7 @@ const (
 	webSessionTTL       = 30 * time.Minute
 	webSessionCookieAge = 12 * time.Hour
 	webMaxRequestBytes  = 1 << 20
+	mcpMaxRequestBytes  = 32 << 20
 	webMaxUploadBytes   = 1 << 30
 )
 
@@ -55,6 +56,7 @@ type webSession struct {
 	client   webExecutor
 	host     string
 	user     string
+	parentID string // cookie value replaced when this session was created
 	lastUsed time.Time
 	mu       sync.Mutex
 
@@ -62,6 +64,7 @@ type webSession struct {
 	transferJobs  map[string]*mcpTransferJob
 	transferOrder []*mcpTransferJob
 	commandJobs   map[string]*mcpCommandJob
+	commandOrder  []*mcpCommandJob
 }
 
 type webApp struct {
@@ -77,6 +80,7 @@ type webApp struct {
 
 	sessionsMu sync.Mutex
 	sessions   map[string]*webSession
+	createMu   sync.Mutex
 }
 
 func newWebApp(dial webDialFunc) *webApp {
@@ -95,6 +99,7 @@ func (a *webApp) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", a.handleIndex)
 	mux.HandleFunc("GET /api/status", a.handleStatus)
+	mux.HandleFunc("POST /api/status", a.handleStatusConnect)
 	mux.HandleFunc("POST /api/connect", a.handleConnect)
 	mux.HandleFunc("POST /api/exec", a.handleExec)
 	mux.HandleFunc("POST /api/disconnect", a.handleDisconnect)
@@ -223,8 +228,20 @@ func (a *webApp) handleConnect(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *webApp) handleStatus(w http.ResponseWriter, r *http.Request) {
+	a.writeStatus(w, r, false)
+}
+
+func (a *webApp) handleStatusConnect(w http.ResponseWriter, r *http.Request) {
+	if !sameOrigin(r) {
+		webError(w, "cross-origin request rejected", http.StatusForbidden)
+		return
+	}
+	a.writeStatus(w, r, true)
+}
+
+func (a *webApp) writeStatus(w http.ResponseWriter, r *http.Request, allowAutoConnect bool) {
 	session := a.sessionFromRequest(r)
-	if session == nil && a.auto != nil {
+	if session == nil && allowAutoConnect && a.auto != nil {
 		var err error
 		session, err = a.createSession(w, r, a.auto)
 		if err != nil {
@@ -247,18 +264,36 @@ func (a *webApp) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *webApp) createSession(w http.ResponseWriter, r *http.Request, config *sshpass.Config) (*webSession, error) {
+	// Serialize session replacement. Concurrent connects can all carry the
+	// same old cookie; without this lock each could insert a new session and
+	// leave the others orphaned until the TTL sweeper runs.
+	a.createMu.Lock()
+	defer a.createMu.Unlock()
 	sessionID, session, err := a.newSession(config)
 	if err != nil {
 		return nil, err
 	}
-	if oldID := webSessionCookie(r); oldID != "" {
-		if old := a.removeSession(oldID); old != nil {
-			old.client.Close()
+	oldID := webSessionCookie(r)
+	session.parentID = oldID
+	var stale []*webSession
+	a.sessionsMu.Lock()
+	if oldID != "" {
+		if old := a.sessions[oldID]; old != nil {
+			delete(a.sessions, oldID)
+			stale = append(stale, old)
+		}
+		for id, candidate := range a.sessions {
+			if candidate.parentID == oldID {
+				delete(a.sessions, id)
+				stale = append(stale, candidate)
+			}
 		}
 	}
-	a.sessionsMu.Lock()
 	a.sessions[sessionID] = session
 	a.sessionsMu.Unlock()
+	for _, old := range stale {
+		old.client.Close()
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     webCookieName,
 		Value:    sessionID,
@@ -298,7 +333,7 @@ func (a *webApp) sessionByID(id string) *webSession {
 	a.sessionsMu.Lock()
 	session := a.sessions[id]
 	var expired *webSession
-	if session != nil && now.Sub(session.lastUsed) > webSessionTTL {
+	if session != nil && now.Sub(session.lastUsed) > webSessionTTL && !session.hasActiveJobs() {
 		delete(a.sessions, id)
 		expired = session
 		session = nil
@@ -311,6 +346,88 @@ func (a *webApp) sessionByID(id string) *webSession {
 		expired.client.Close()
 	}
 	return session
+}
+
+func (j *mcpTransferJob) isRunning() bool {
+	j.mu.RLock()
+	defer j.mu.RUnlock()
+	return j.status == transferRunning
+}
+
+func (j *mcpCommandJob) isRunning() bool {
+	j.mu.RLock()
+	defer j.mu.RUnlock()
+	return j.status == commandRunning
+}
+
+func (s *webSession) hasActiveJobs() bool {
+	s.jobsMu.Lock()
+	defer s.jobsMu.Unlock()
+	for _, job := range s.transferJobs {
+		if job.isRunning() {
+			return true
+		}
+	}
+	for _, job := range s.commandJobs {
+		if job.isRunning() {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *webApp) touchSession(id string) bool {
+	if id == "" {
+		return false
+	}
+	a.sessionsMu.Lock()
+	defer a.sessionsMu.Unlock()
+	session := a.sessions[id]
+	if session == nil {
+		return false
+	}
+	session.lastUsed = a.now()
+	return true
+}
+
+func (a *webApp) expireSessions() {
+	now := a.now()
+	a.sessionsMu.Lock()
+	var expired []*webSession
+	for id, session := range a.sessions {
+		if now.Sub(session.lastUsed) <= webSessionTTL {
+			continue
+		}
+		if session.hasActiveJobs() {
+			session.lastUsed = now
+			continue
+		}
+		delete(a.sessions, id)
+		expired = append(expired, session)
+	}
+	a.sessionsMu.Unlock()
+	for _, session := range expired {
+		session.client.Close()
+	}
+}
+
+func (a *webApp) keepSessionAlive(id string, done <-chan struct{}) {
+	interval := webSessionTTL / 3
+	if interval <= 0 {
+		interval = time.Minute
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if !a.touchSession(id) {
+				return
+			}
+		case <-done:
+			return
+		}
+	}
 }
 
 func (a *webApp) handleExec(w http.ResponseWriter, r *http.Request) {
@@ -475,11 +592,19 @@ func normalizeAllowedHosts(hosts []string) map[string]struct{} {
 }
 
 func decodeWebJSON(w http.ResponseWriter, r *http.Request, target any) error {
+	return decodeJSON(w, r, target, webMaxRequestBytes)
+}
+
+func decodeMCPJSON(w http.ResponseWriter, r *http.Request, target any) error {
+	return decodeJSON(w, r, target, mcpMaxRequestBytes)
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, target any, limit int64) error {
 	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mediaType != "application/json" {
 		return fmt.Errorf("Content-Type must be application/json")
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, webMaxRequestBytes)
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(target); err != nil {
@@ -545,6 +670,18 @@ func Run(address string, autoConfig *sshpass.Config, extraAllowedHosts ...string
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
+	go func() {
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				app.expireSessions()
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
 
 	serveErr := make(chan error, 1)
 	go func() {

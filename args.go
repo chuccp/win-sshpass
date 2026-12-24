@@ -17,6 +17,11 @@ const (
 // ParseSSHArgs parses SSH command arguments.
 func ParseSSHArgs(args []string) (*Config, string) { return arguments.ParseSSHArgs(args) }
 
+// ParseSSHArgsStrict parses SSH arguments and rejects unsupported options.
+func ParseSSHArgsStrict(args []string) (*Config, string, error) {
+	return arguments.ParseSSHArgsStrict(args)
+}
+
 // SSHArgsUserExplicit reports whether ssh-style args explicitly specify
 // user@host (rather than only a bare host).
 func SSHArgsUserExplicit(args []string) bool { return arguments.SSHArgsUserExplicit(args) }

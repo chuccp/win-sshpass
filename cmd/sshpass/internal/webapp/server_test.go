@@ -353,8 +353,26 @@ func TestWebAutoConnectStatus(t *testing.T) {
 		PasswordSet: true,
 	}
 
+	getResponse := httptest.NewRecorder()
+	app.Handler().ServeHTTP(getResponse, webRequest(http.MethodGet, "/api/status", nil, nil))
+	var getResult map[string]any
+	if err := json.Unmarshal(getResponse.Body.Bytes(), &getResult); err != nil {
+		t.Fatal(err)
+	}
+	if getResult["connected"] != false || *connectedConfig != nil {
+		t.Fatalf("GET /api/status auto-connected: %+v config=%v", getResult, *connectedConfig)
+	}
+
+	crossOrigin := webRequest(http.MethodPost, "/api/status", map[string]any{}, nil)
+	crossOrigin.Header.Set("Origin", "https://attacker.example")
+	crossOriginResponse := httptest.NewRecorder()
+	app.Handler().ServeHTTP(crossOriginResponse, crossOrigin)
+	if crossOriginResponse.Code != http.StatusForbidden || *connectedConfig != nil {
+		t.Fatalf("cross-origin auto-connect = %d config=%v", crossOriginResponse.Code, *connectedConfig)
+	}
+
 	response := httptest.NewRecorder()
-	app.Handler().ServeHTTP(response, webRequest(http.MethodGet, "/api/status", nil, nil))
+	app.Handler().ServeHTTP(response, webRequest(http.MethodPost, "/api/status", map[string]any{}, nil))
 	if response.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
 	}
@@ -388,13 +406,81 @@ func TestWebAutoConnectFailureFallsBackToForm(t *testing.T) {
 	app.auto = &sshpass.Config{Host: "auto.example"}
 
 	response := httptest.NewRecorder()
-	app.Handler().ServeHTTP(response, webRequest(http.MethodGet, "/api/status", nil, nil))
+	app.Handler().ServeHTTP(response, webRequest(http.MethodPost, "/api/status", map[string]any{}, nil))
 	var result map[string]any
 	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
 		t.Fatal(err)
 	}
 	if result["connected"] != false || !strings.Contains(result["error"].(string), "authentication failed") {
 		t.Errorf("auto-connect failure = %+v", result)
+	}
+}
+
+func TestWebSessionSweeperExpiresIdleSessionsButKeepsActiveJobs(t *testing.T) {
+	client := &fakeWebExecutor{}
+	app, _ := newWebTestApp(t, client, nil)
+	now := time.Now()
+	app.now = func() time.Time { return now }
+	connectWebTest(t, app)
+
+	app.sessionsMu.Lock()
+	var session *webSession
+	for _, candidate := range app.sessions {
+		session = candidate
+	}
+	app.sessionsMu.Unlock()
+	if session == nil {
+		t.Fatal("connected session missing")
+	}
+
+	session.jobsMu.Lock()
+	session.commandJobs = map[string]*mcpCommandJob{
+		"active": {id: "active", status: commandRunning},
+	}
+	session.jobsMu.Unlock()
+
+	now = now.Add(webSessionTTL + time.Second)
+	app.expireSessions()
+	app.sessionsMu.Lock()
+	count := len(app.sessions)
+	app.sessionsMu.Unlock()
+	if count != 1 || client.closed() != 0 {
+		t.Fatalf("session with an active command job expired early: sessions=%d closes=%d", count, client.closed())
+	}
+
+	session.commandJobs["active"].mu.Lock()
+	session.commandJobs["active"].status = commandCompleted
+	session.commandJobs["active"].mu.Unlock()
+	now = now.Add(webSessionTTL + time.Second)
+	app.expireSessions()
+	app.sessionsMu.Lock()
+	count = len(app.sessions)
+	app.sessionsMu.Unlock()
+	if count != 0 || client.closed() != 1 {
+		t.Fatalf("idle session was not swept: sessions=%d closes=%d", count, client.closed())
+	}
+}
+
+func TestWebTerminalHeartbeatAdvancesSessionExpiry(t *testing.T) {
+	client := &fakeWebExecutor{}
+	app, _ := newWebTestApp(t, client, nil)
+	now := time.Now()
+	app.now = func() time.Time { return now }
+	connectWebTest(t, app)
+	app.sessionsMu.Lock()
+	var id string
+	for key := range app.sessions {
+		id = key
+	}
+	app.sessionsMu.Unlock()
+	now = now.Add(webSessionTTL / 2)
+	if !app.touchSession(id) {
+		t.Fatal("touchSession did not find active session")
+	}
+	now = now.Add(webSessionTTL/2 + time.Second)
+	app.expireSessions()
+	if len(app.sessions) != 1 {
+		t.Fatal("heartbeat did not keep the session alive before expiry")
 	}
 }
 

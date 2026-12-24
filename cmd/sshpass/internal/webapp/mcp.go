@@ -177,12 +177,18 @@ func (a *webApp) handleMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request mcpRequest
-	if err := decodeWebJSON(w, r, &request); err != nil {
+	if err := decodeMCPJSON(w, r, &request); err != nil {
 		writeMCPResponse(w, nil, nil, &mcpError{Code: -32700, Message: err.Error()})
 		return
 	}
 	if request.JSONRPC != "2.0" || request.Method == "" {
 		writeMCPResponse(w, request.ID, nil, &mcpError{Code: -32600, Message: "invalid JSON-RPC request"})
+		return
+	}
+	// JSON-RPC notifications carry no id and must not receive a response.
+	// Never execute tool calls from a notification.
+	if len(request.ID) == 0 {
+		w.WriteHeader(http.StatusAccepted)
 		return
 	}
 

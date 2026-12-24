@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"os"
+	"path"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +21,9 @@ const (
 
 	transferDirectionUpload   = "upload"
 	transferDirectionDownload = "download"
+
+	// maxMCPTransferJobs bounds retained transfer history per Web session.
+	maxMCPTransferJobs = 100
 )
 
 // webTransfer is the narrow upload/download surface used by asynchronous MCP
@@ -240,15 +245,24 @@ func (a *webApp) startMCPTransfer(session *webSession, direction string, rawArgs
 			return mcpToolError("remote_path must be a regular file")
 		}
 		job.totalBytes = info.Size()
+		if localInfo, statErr := os.Stat(args.LocalPath); statErr == nil && localInfo.IsDir() {
+			job.localPath = filepath.Join(args.LocalPath, path.Base(args.RemotePath))
+		}
+	} else {
+		if remoteInfo, statErr := handle.Stat(args.RemotePath); statErr == nil && remoteInfo != nil && remoteInfo.IsDir() {
+			job.remotePath = path.Join(args.RemotePath, filepath.Base(args.LocalPath))
+		} else if strings.HasSuffix(args.RemotePath, "/") {
+			job.remotePath = path.Join(args.RemotePath, filepath.Base(args.LocalPath))
+		}
 	}
 	session.addTransferJob(job)
 
 	go func() {
 		var transferErr error
 		if direction == transferDirectionUpload {
-			transferErr = handle.Upload(args.LocalPath, args.RemotePath)
+			transferErr = handle.Upload(args.LocalPath, job.remotePath)
 		} else {
-			transferErr = handle.Download(args.RemotePath, args.LocalPath)
+			transferErr = handle.Download(args.RemotePath, job.localPath)
 		}
 		_ = handle.Close()
 		job.finish(transferErr)
@@ -324,6 +338,20 @@ func (s *webSession) addTransferJob(job *mcpTransferJob) {
 		s.transferOrder = append(s.transferOrder, job)
 	}
 	s.transferJobs[job.id] = job
+	for len(s.transferOrder) > maxMCPTransferJobs {
+		victim := -1
+		for i, candidate := range s.transferOrder {
+			if !candidate.isRunning() {
+				victim = i
+				break
+			}
+		}
+		if victim < 0 {
+			break
+		}
+		delete(s.transferJobs, s.transferOrder[victim].id)
+		s.transferOrder = append(s.transferOrder[:victim], s.transferOrder[victim+1:]...)
+	}
 }
 
 func (s *webSession) transferJob(id string) *mcpTransferJob {

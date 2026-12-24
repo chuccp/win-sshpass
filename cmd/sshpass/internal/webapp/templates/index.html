@@ -879,12 +879,13 @@
         uploadName.textContent = `Preparing 1/${prepared.length} files…`;
         uploadPercent.textContent = "0%";
         uploadBar.style.width = "0%";
+        const uploadBasePath = currentPath;
 
         try {
           for (let index = 0; index < prepared.length; index++) {
             const entry = prepared[index];
             const { item, relativePath, directories, filename, weight } = entry;
-          let remoteDir = currentPath;
+          let remoteDir = uploadBasePath;
           for (const directory of directories) {
             remoteDir = remoteDir.endsWith("/") ? remoteDir + directory : `${remoteDir}/${directory}`;
             await jsonRequest("/api/mkdir", { path: remoteDir });
@@ -1002,7 +1003,7 @@
 
       async function refreshStatus() {
         try {
-          const data = await jsonRequest("/api/status");
+          const data = await jsonRequest("/api/status", {});
           if (data.connected) showWorkspace(data);
           else showConnect(data.error || "");
         } catch (error) {

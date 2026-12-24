@@ -48,3 +48,19 @@ func TestMCPSftpWriteFailureKeepsDestination(t *testing.T) {
 		t.Fatalf("cleanup = %v, want only temp path %q", files.removed, files.created)
 	}
 }
+
+func TestMCPSftpWriteAcceptsMoreThanWebJSONBodyLimit(t *testing.T) {
+	files := &fakeWebFileSystem{}
+	app, sessionID := newMCPWriteTestApp(t, files)
+	content := strings.Repeat("x", 2<<20)
+	out := callMCPCommandToolForTest(t, app, sessionID, "sftp_write", map[string]any{
+		"path":    "/home/root/large.txt",
+		"content": content,
+	})
+	if out.IsError {
+		t.Fatalf("sftp_write 2 MiB content error: %s", out.Text)
+	}
+	if files.createdBuf.Len() != len(content) {
+		t.Fatalf("sftp_write staged %d bytes, want %d", files.createdBuf.Len(), len(content))
+	}
+}

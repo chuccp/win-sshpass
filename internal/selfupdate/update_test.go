@@ -118,8 +118,15 @@ func TestArchiveExt(t *testing.T) {
 }
 
 func TestIsExecutableEntry(t *testing.T) {
-	yes := []string{"win-sshpass", "win-sshpass.exe", "WIN-SSHPASS.EXE", "dir/win-sshpass.exe", `dir\win-sshpass.exe`, "./win-sshpass"}
-	no := []string{"README.md", "win-sshpass.txt", "win-sshpass.exe.old", "win-sshpass-v1.0.0-amd64.zip", ""}
+	name := executableName()
+	other := "win-sshpass"
+	if runtime.GOOS == "windows" {
+		other = "win-sshpass"
+	} else {
+		other = "win-sshpass.exe"
+	}
+	yes := []string{name, strings.ToUpper(name), "dir/" + name, `dir\` + name, "./" + name}
+	no := []string{"README.md", "win-sshpass.txt", name + ".old", other, "win-sshpass-v1.0.0-amd64.zip", ""}
 	for _, name := range yes {
 		if !isExecutableEntry(name) {
 			t.Errorf("isExecutableEntry(%q) = false, want true", name)
@@ -135,7 +142,16 @@ func TestIsExecutableEntry(t *testing.T) {
 // fakeBinary returns a payload that passes verifyBinary: a known executable
 // header plus enough padding to clear the minimum-size check.
 func fakeBinary(marker string) []byte {
-	buf := bytes.NewBufferString("MZ" + marker)
+	var magic []byte
+	switch runtime.GOOS {
+	case "windows":
+		magic = []byte("MZ")
+	case "linux":
+		magic = []byte{0x7f, 'E', 'L', 'F'}
+	default:
+		magic = []byte{0xcf, 0xfa, 0xed, 0xfe}
+	}
+	buf := bytes.NewBuffer(append(magic, []byte(marker)...))
 	buf.Write(bytes.Repeat([]byte{0}, minBinarySize))
 	return buf.Bytes()
 }
@@ -202,12 +218,12 @@ func TestExtractBinary(t *testing.T) {
 	}{
 		{"zip", writeZipFixture(t, map[string][]byte{
 			"README.md":       []byte("# win-sshpass"),
-			"win-sshpass.exe": want,
+			executableName():  want,
 			"README.zh-CN.md": []byte("# win-sshpass"),
 		})},
 		{"tar.gz", writeTarGzFixture(t, map[string][]byte{
 			"README.md":       []byte("# win-sshpass"),
-			"win-sshpass":     want,
+			executableName():  want,
 			"README.zh-CN.md": []byte("# win-sshpass"),
 		})},
 	} {
@@ -437,8 +453,8 @@ func newFakeRelease(t *testing.T, tag string, payload []byte) *fakeRelease {
 	// workflow produces.
 	archives, installers := assetNames(tag)
 	fr.installers = installers
-	zipBody := buildZip(t, map[string][]byte{"win-sshpass.exe": payload, "README.md": []byte("docs")})
-	tarBody := buildTarGz(t, map[string][]byte{"win-sshpass": payload, "README.md": []byte("docs")})
+	zipBody := buildZip(t, map[string][]byte{executableName(): payload, "README.md": []byte("docs")})
+	tarBody := buildTarGz(t, map[string][]byte{executableName(): payload, "README.md": []byte("docs")})
 
 	for _, name := range archives {
 		if archiveExt(name) == ".zip" {
@@ -457,10 +473,14 @@ func newFakeRelease(t *testing.T, tag string, payload []byte) *fakeRelease {
 		// to skip them, because they are applied by the OS package manager
 		// rather than by replacing a running executable.
 		for _, name := range append(append([]string{}, fr.assetNames...), fr.installers...) {
+			assetSize := len(fr.bodies[name])
+			if assetSize == 0 {
+				assetSize = 1024
+			}
 			assets = append(assets, map[string]any{
 				"name":                 name,
 				"browser_download_url": fr.server.URL + "/dl/" + name,
-				"size":                 1024,
+				"size":                 assetSize,
 			})
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -479,6 +499,10 @@ func newFakeRelease(t *testing.T, tag string, payload []byte) *fakeRelease {
 			// An installer or an unknown asset: nothing to serve, and the
 			// updater must never ask for one in the first place.
 			http.NotFound(w, r)
+			return
+		}
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
 			return
 		}
 		fr.downloadHits++
@@ -764,6 +788,26 @@ func TestSelfUpdateForceReinstalls(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(target); !bytes.Equal(got, payload) {
 		t.Error("target was not replaced by the forced reinstall")
+	}
+}
+
+func TestSelfUpdateVersionForcesSameVersionReinstall(t *testing.T) {
+	payload := fakeBinary("version-pinned-same")
+	fr := newFakeRelease(t, Version, payload)
+	useReleaseAPI(t, fr)
+	target := testTargetPath(t)
+	if err := os.WriteFile(target, []byte("previous build"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	res, err := SelfUpdate(UpdateOptions{TargetPath: target, Version: Version})
+	if err != nil {
+		t.Fatalf("SelfUpdate failed: %v", err)
+	}
+	if res.UpdateAvailable || !res.Updated {
+		t.Fatalf("SelfUpdate = %+v, want forced same-version install", res)
+	}
+	if got, _ := os.ReadFile(target); !bytes.Equal(got, payload) {
+		t.Error("target was not replaced by the version-pinned install")
 	}
 }
 

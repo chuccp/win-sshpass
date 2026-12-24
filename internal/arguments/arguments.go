@@ -16,28 +16,54 @@ func ParseRemotePathArg(arg string) (user, host, remotePath string, ok bool) {
 		return "", "", "", false
 	}
 
-	remainder := arg
-	if at := strings.IndexByte(arg, '@'); at >= 0 {
-		if at == 0 {
-			return "", "", "", false
+	// Find the first colon outside IPv6 brackets. An '@' only denotes a
+	// username when it occurs before that separator; an '@' later in the
+	// remote path (for example host:/tmp/archive@2026.tar) is just a filename.
+	colon := -1
+	inBracket := false
+	for i := 0; i < len(arg); i++ {
+		switch arg[i] {
+		case '[':
+			if inBracket {
+				return "", "", "", false
+			}
+			inBracket = true
+		case ']':
+			if !inBracket {
+				return "", "", "", false
+			}
+			inBracket = false
+		case ':':
+			if !inBracket {
+				colon = i
+			}
 		}
-		user = arg[:at]
-		remainder = arg[at+1:]
-	}
-
-	if strings.HasPrefix(remainder, "[") {
-		closeBracket := strings.IndexByte(remainder, ']')
-		if closeBracket <= 1 || closeBracket+1 >= len(remainder) || remainder[closeBracket+1] != ':' {
-			return "", "", "", false
+		if colon >= 0 {
+			break
 		}
-		return user, remainder[:closeBracket+1], remainder[closeBracket+2:], true
 	}
-
-	colon := strings.IndexByte(remainder, ':')
 	if colon <= 0 {
 		return "", "", "", false
 	}
-	return user, remainder[:colon], remainder[colon+1:], true
+	hostPort := arg[:colon]
+	if at := strings.LastIndexByte(hostPort, '@'); at >= 0 {
+		if at == 0 {
+			return "", "", "", false
+		}
+		user = hostPort[:at]
+		hostPort = hostPort[at+1:]
+	}
+	if hostPort == "" {
+		return "", "", "", false
+	}
+	if strings.HasPrefix(hostPort, "[") {
+		if !strings.HasSuffix(hostPort, "]") || len(hostPort) <= 2 {
+			return "", "", "", false
+		}
+	} else if strings.ContainsAny(hostPort, "[]") {
+		return "", "", "", false
+	}
+	return user, hostPort, arg[colon+1:], true
 }
 
 // CommandType represents the command type.
@@ -53,32 +79,35 @@ const (
 // It returns a Config populated from the arguments and any trailing command
 // string.
 func ParseSSHArgs(args []string) (*cfgpkg.Config, string) {
-	config, command, _ := parseSSHArgs(args)
+	config, command, _, _ := parseSSHArgs(args)
 	return config, command
+}
+
+// ParseSSHArgsStrict is the checked variant of ParseSSHArgs used by the CLI.
+// It rejects unsupported options instead of treating their operands as a host.
+func ParseSSHArgsStrict(args []string) (*cfgpkg.Config, string, error) {
+	config, command, _, err := parseSSHArgs(args)
+	return config, command, err
 }
 
 // SSHArgsUserExplicit reports whether args contain an explicit user@host
 // destination. Bare-host forms inherit the configured username instead of
 // overriding it with ParseSSHArgs's default "root".
 func SSHArgsUserExplicit(args []string) bool {
-	_, _, explicit := parseSSHArgs(args)
+	_, _, explicit, _ := parseSSHArgs(args)
 	return explicit
 }
 
-func parseSSHArgs(args []string) (*cfgpkg.Config, string, bool) {
+func parseSSHArgs(args []string) (*cfgpkg.Config, string, bool, error) {
 	config := cfgpkg.NewConfig()
 	config.Port = "" // clear default; only set if -p is explicitly used
 	var command string
 	userExplicit := false
+	optionsDone := false
 
 	i := 0
 	for i < len(args) {
 		arg := args[i]
-		if arg == "ssh" {
-			// skip the ssh command itself
-			i++
-			continue
-		}
 		if config.Host != "" {
 			// Once the destination host is known, all remaining arguments are
 			// the remote command, matching OpenSSH. --bg is a project-specific
@@ -91,30 +120,64 @@ func parseSSHArgs(args []string) (*cfgpkg.Config, string, bool) {
 			command = JoinArgs(args[i:])
 			break
 		}
-		if arg == "-p" && i+1 < len(args) {
-			config.Port = args[i+1]
-			i += 2
-			continue
-		}
-		if arg == "-i" && i+1 < len(args) {
-			config.KeyPath = args[i+1]
-			i += 2
-			continue
-		}
-		if arg == "-o" && i+1 < len(args) {
-			// skip ssh options like StrictHostKeyChecking=no
-			i += 2
-			continue
-		}
-		if arg == "-v" {
-			// skip verbose flag (not supported natively)
+		if arg == "ssh" && !optionsDone {
+			// skip the ssh command itself
 			i++
 			continue
 		}
-		if arg == "--bg" || arg == "-bg" {
-			// run the command detached from the session (see BackgroundCommand)
-			config.Background = true
+		if !optionsDone && arg == "--" {
+			optionsDone = true
 			i++
+			continue
+		}
+		if !optionsDone && strings.HasPrefix(arg, "-") && arg != "-" {
+			if arg == "--bg" || arg == "-bg" {
+				config.Background = true
+				i++
+				continue
+			}
+			name, attached := sshOptionName(arg)
+			switch name {
+			case "-p":
+				value, consumed, err := sshOptionValue(args, i, attached, name)
+				if err != nil {
+					return config, "", userExplicit, err
+				}
+				config.Port = value
+				i += consumed
+			case "-i":
+				value, consumed, err := sshOptionValue(args, i, attached, name)
+				if err != nil {
+					return config, "", userExplicit, err
+				}
+				config.KeyPath = value
+				i += consumed
+			case "-l":
+				value, consumed, err := sshOptionValue(args, i, attached, name)
+				if err != nil {
+					return config, "", userExplicit, err
+				}
+				config.User = value
+				userExplicit = true
+				i += consumed
+			case "-o":
+				_, consumed, err := sshOptionValue(args, i, attached, name)
+				if err != nil {
+					return config, "", userExplicit, err
+				}
+				i += consumed
+			case "-v", "-q":
+				if attached != "" && name == "-v" && strings.Trim(attached, "v") == "" {
+					i++
+					continue
+				}
+				if attached != "" {
+					return config, "", userExplicit, fmt.Errorf("unsupported ssh option %q", arg)
+				}
+				i++
+			default:
+				return config, "", userExplicit, fmt.Errorf("unsupported ssh option %q", arg)
+			}
 			continue
 		}
 		if strings.Contains(arg, "@") {
@@ -132,17 +195,46 @@ func parseSSHArgs(args []string) (*cfgpkg.Config, string, bool) {
 		// is taken as the host and resolved by the OS. Tokens containing
 		// whitespace are left alone — they are far more likely to be a command
 		// than a host name.
-		if config.Host == "" && !strings.HasPrefix(arg, "-") && !strings.ContainsAny(arg, " \t") {
+		if (optionsDone || !strings.HasPrefix(arg, "-")) && !strings.ContainsAny(arg, " \t") {
 			config.Host = arg
 			i++
 			continue
 		}
 		// Unknown option-like tokens before the destination are ignored for
 		// compatibility with OpenSSH options that this client handles natively.
+		if optionsDone {
+			// A multi-word token after "--" is still not a hostname.
+			i++
+			continue
+		}
 		i++
 	}
 
-	return config, command, userExplicit
+	return config, command, userExplicit, nil
+}
+
+func sshOptionName(arg string) (name, attached string) {
+	if len(arg) >= 2 && arg[0] == '-' {
+		// Single-letter SSH options may carry their value attached, e.g. -p2222.
+		if len(arg) > 2 && arg[1] != '-' {
+			switch arg[1] {
+			case 'p', 'i', 'l', 'o', 'v', 'q':
+				return arg[:2], arg[2:]
+			}
+		}
+		return arg, ""
+	}
+	return arg, ""
+}
+
+func sshOptionValue(args []string, i int, attached, name string) (string, int, error) {
+	if attached != "" {
+		return attached, 1, nil
+	}
+	if i+1 >= len(args) || args[i+1] == "" {
+		return "", 0, fmt.Errorf("ssh option %s requires a value", name)
+	}
+	return args[i+1], 2, nil
 }
 
 // ParseSCPArgs parses scp command arguments. It returns a Config populated from

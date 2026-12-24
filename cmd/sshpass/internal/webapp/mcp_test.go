@@ -109,6 +109,52 @@ func TestMCPLifecycleAndTools(t *testing.T) {
 	}
 }
 
+func TestMCPNotificationsNeverExecuteOrReturnJSONRPCResponse(t *testing.T) {
+	client := &fakeFileClient{fakeWebExecutor: &fakeWebExecutor{}, files: &fakeWebFileSystem{cwd: "/"}}
+	app, _ := newWebTestApp(t, client, nil)
+	app.auto = &sshpass.Config{Host: "example.com", User: "root", Port: "22", Password: "secret", PasswordSet: true}
+
+	initResponse := httptest.NewRecorder()
+	app.Handler().ServeHTTP(initResponse, webRequest(http.MethodPost, "/mcp", mcpRequestFor("initialize", 1, map[string]any{
+		"protocolVersion": "2025-03-26",
+	}), nil))
+	sessionID := initResponse.Header().Get(mcpSessionHeader)
+	if sessionID == "" {
+		t.Fatalf("initialize failed: %d %s", initResponse.Code, initResponse.Body.String())
+	}
+
+	toolNotification := webRequest(http.MethodPost, "/mcp", mcpRequestFor("tools/call", -1, map[string]any{
+		"name":      "ssh_exec",
+		"arguments": map[string]any{"command": "touch-should-not-run"},
+	}), nil)
+	toolNotification.Header.Set(mcpSessionHeader, sessionID)
+	response := httptest.NewRecorder()
+	app.Handler().ServeHTTP(response, toolNotification)
+	if response.Code != http.StatusAccepted || response.Body.Len() != 0 {
+		t.Fatalf("tool notification response = %d %q, want empty 202", response.Code, response.Body.String())
+	}
+	client.mu.Lock()
+	commands := append([]string(nil), client.commands...)
+	client.mu.Unlock()
+	if len(commands) != 0 {
+		t.Fatalf("a tools/call notification executed commands: %v", commands)
+	}
+
+	initNotification := httptest.NewRecorder()
+	app.Handler().ServeHTTP(initNotification, webRequest(http.MethodPost, "/mcp", mcpRequestFor("initialize", -1, map[string]any{
+		"protocolVersion": "2025-03-26",
+	}), nil))
+	if initNotification.Code != http.StatusAccepted || initNotification.Body.Len() != 0 {
+		t.Fatalf("initialize notification response = %d %q, want empty 202", initNotification.Code, initNotification.Body.String())
+	}
+	app.sessionsMu.Lock()
+	sessionCount := len(app.sessions)
+	app.sessionsMu.Unlock()
+	if sessionCount != 1 {
+		t.Fatalf("initialize notification created a session: sessions=%d", sessionCount)
+	}
+}
+
 func TestMCPRequiresConfiguredConnection(t *testing.T) {
 	client := &fakeWebExecutor{}
 	app, _ := newWebTestApp(t, client, nil)

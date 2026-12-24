@@ -3,6 +3,7 @@ package copycmd
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -26,11 +27,13 @@ func (i copyTestInfo) IsDir() bool        { return i.dir }
 func (i copyTestInfo) Sys() any           { return nil }
 
 type copyTestConn struct {
-	statInfo   os.FileInfo
-	statErr    error
-	uploads    []string
-	downloads  []string
-	closeCount int
+	statInfo         os.FileInfo
+	statErr          error
+	uploads          []string
+	downloads        []string
+	contentUploads   []string
+	contentDownloads []string
+	closeCount       int
 }
 
 func (c *copyTestConn) Upload(localPath, remotePath string) error {
@@ -45,6 +48,14 @@ func (c *copyTestConn) Download(remotePath, localPath string) error {
 
 func (c *copyTestConn) StatInfo(string) (os.FileInfo, error) { return c.statInfo, c.statErr }
 func (c *copyTestConn) Close() error                         { c.closeCount++; return nil }
+func (c *copyTestConn) UploadDirectoryContents(localPath, remotePath string) error {
+	c.contentUploads = append(c.contentUploads, localPath+" -> "+remotePath)
+	return nil
+}
+func (c *copyTestConn) DownloadDirectoryContents(remotePath, localPath string) error {
+	c.contentDownloads = append(c.contentDownloads, remotePath+" -> "+localPath)
+	return nil
+}
 
 func testOpen(conn *copyTestConn, opens *int) OpenTransfer {
 	return func() (FileTransfer, error) {
@@ -128,5 +139,60 @@ func TestRunRsyncRejectsMultipleSourcesForNonDirectoryDestination(t *testing.T) 
 	}
 	if len(conn.uploads) != 0 {
 		t.Fatalf("uploads after rejected multi-source upload = %v", conn.uploads)
+	}
+}
+
+func TestSCPDirectoryUsesCopyDestinationNotExtraBasename(t *testing.T) {
+	localDir := t.TempDir()
+	conn := &copyTestConn{statErr: os.ErrNotExist}
+	opens := 0
+	if err := RunSCP(testOpen(conn, &opens), []string{localDir, "host:/tmp/new-copy"}); err != nil {
+		t.Fatalf("RunSCP error = %v", err)
+	}
+	if len(conn.contentUploads) != 1 || conn.contentUploads[0] != localDir+" -> /tmp/new-copy" {
+		t.Fatalf("directory upload mapping = %v, want contents into /tmp/new-copy", conn.contentUploads)
+	}
+
+	conn = &copyTestConn{statInfo: copyTestInfo{name: "existing", dir: true}}
+	opens = 0
+	if err := RunSCP(testOpen(conn, &opens), []string{localDir, "host:/tmp/existing"}); err != nil {
+		t.Fatalf("RunSCP existing-dir error = %v", err)
+	}
+	if len(conn.uploads) != 1 || len(conn.contentUploads) != 0 {
+		t.Fatalf("existing destination should append basename: uploads=%v contents=%v", conn.uploads, conn.contentUploads)
+	}
+}
+
+func TestSCPDownloadDirectoryIntoNewTargetCopiesContents(t *testing.T) {
+	conn := &copyTestConn{statInfo: copyTestInfo{name: "src", dir: true}}
+	localTarget := filepath.Join(t.TempDir(), "logs")
+	opens := 0
+	if err := RunSCP(testOpen(conn, &opens), []string{"host:/var/log/src", localTarget}); err != nil {
+		t.Fatalf("RunSCP error = %v", err)
+	}
+	if len(conn.contentDownloads) != 1 || conn.contentDownloads[0] != "/var/log/src -> "+localTarget {
+		t.Fatalf("directory download mapping = %v", conn.contentDownloads)
+	}
+}
+
+func TestRsyncTrailingSlashSourceCopiesContents(t *testing.T) {
+	localDir := t.TempDir()
+	source := localDir + string(os.PathSeparator)
+	conn := &copyTestConn{statInfo: copyTestInfo{name: "existing", dir: true}}
+	opens := 0
+	if err := RunRsync(testOpen(conn, &opens), []string{"-a", source, "host:/srv/dest/"}); err != nil {
+		t.Fatalf("RunRsync upload error = %v", err)
+	}
+	if len(conn.contentUploads) != 1 || conn.contentUploads[0] != source+" -> /srv/dest/" {
+		t.Fatalf("trailing-slash upload mapping = %v", conn.contentUploads)
+	}
+
+	conn = &copyTestConn{statInfo: copyTestInfo{name: "data", dir: true}}
+	opens = 0
+	if err := RunRsync(testOpen(conn, &opens), []string{"-a", "host:/srv/data/", "./local/"}); err != nil {
+		t.Fatalf("RunRsync download error = %v", err)
+	}
+	if len(conn.contentDownloads) != 1 || conn.contentDownloads[0] != "/srv/data/ -> ./local/" {
+		t.Fatalf("trailing-slash download mapping = %v", conn.contentDownloads)
 	}
 }

@@ -167,6 +167,65 @@ func TestParseConfigFileNoRecognizedKeys(t *testing.T) {
 	}
 }
 
+func TestLoadConfigRejectsUnknownKeysAndMalformedLines(t *testing.T) {
+	for name, body := range map[string]string{
+		"unknown key":   "host: h\nstrict_hostkey: true\n",
+		"missing colon": "host: h\nthis is not a config line\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := LoadConfig(writeTempFile(t, body)); err == nil {
+				t.Fatalf("LoadConfig accepted invalid config %q", body)
+			}
+		})
+	}
+}
+
+func TestLoadConfigExplicitEmptyPassword(t *testing.T) {
+	cfg, err := LoadConfig(writeTempFile(t, "host: h\npassword:\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.PasswordSet || !cfg.HasPassword() || cfg.Password != "" {
+		t.Fatalf("explicit empty password not recognized: %+v", cfg)
+	}
+}
+
+func TestExpandHomePath(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	for _, input := range []string{"~/a/b", `~\a\b`} {
+		want := filepath.Join(home, "a", "b")
+		if got := ExpandHomePath(input); got != want {
+			t.Errorf("ExpandHomePath(%q) = %q, want %q", input, got, want)
+		}
+	}
+	for _, input := range []string{"~other/key", "/abs/path", "relative/path", ""} {
+		if got := ExpandHomePath(input); got != input {
+			t.Errorf("ExpandHomePath(%q) changed to %q", input, got)
+		}
+	}
+}
+
+func TestMergeFromExplicitFalseAndEmptyOverrides(t *testing.T) {
+	dst := &Config{
+		StrictHostKey: true,
+		KeyPath:       "/old/key",
+		ProxyURL:      "socks5://127.0.0.1:1080",
+	}
+	dst.MergeFrom(&Config{
+		StrictHostKey:    false,
+		StrictHostKeySet: true,
+		KeyPath:          "",
+		KeyPathSet:       true,
+		ProxyURL:         "",
+		ProxyURLSet:      true,
+	})
+	if dst.StrictHostKey || dst.KeyPath != "" || dst.ProxyURL != "" {
+		t.Fatalf("explicit empty/false overrides were not applied: %+v", dst)
+	}
+}
+
 func TestParseConfigFileEmptyFile(t *testing.T) {
 	path := writeTempFile(t, "")
 	_, err := LoadConfig(path)

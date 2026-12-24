@@ -40,3 +40,10 @@ func TestREADMEConfigConstruction(t *testing.T) {
 		MergeFrom(*sshpass.Config)
 	} = (*sshpass.Config)(nil)
 }
+
+func TestDeployPublicKeyTypedNilClientReturnsError(t *testing.T) {
+	var client *sshpass.Client
+	if err := sshpass.DeployPublicKey(client, []byte("ssh-ed25519 AAAA test")); err == nil {
+		t.Fatal("DeployPublicKey accepted a typed-nil client")
+	}
+}

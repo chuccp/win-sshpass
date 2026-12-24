@@ -261,6 +261,13 @@ func TestParseRemotePathArg(t *testing.T) {
 			wantRemote: true,
 		},
 		{
+			name:       "at-sign in remote path without user",
+			input:      "host:/tmp/archive@2026.tar",
+			wantHost:   "host",
+			wantPath:   "/tmp/archive@2026.tar",
+			wantRemote: true,
+		},
+		{
 			name:  "Windows local path",
 			input: `C:\Users\cao\file.txt`,
 		},
@@ -360,6 +367,26 @@ func TestSSHArgsUserExplicit(t *testing.T) {
 	}
 	if SSHArgsUserExplicit([]string{"ssh", "-p", "2222", "host", "echo", "a@b"}) {
 		t.Error("command argument containing @ incorrectly reported as explicit user")
+	}
+}
+
+func TestParseSSHArgsStrictHandlesPreHostOptions(t *testing.T) {
+	cfg, cmd, err := ParseSSHArgsStrict([]string{"ssh", "-l", "deploy", "example.com", "id"})
+	if err != nil {
+		t.Fatalf("ParseSSHArgsStrict error: %v", err)
+	}
+	if cfg.User != "deploy" || cfg.Host != "example.com" || cmd != "id" {
+		t.Fatalf("login option parse = User:%q Host:%q cmd:%q", cfg.User, cfg.Host, cmd)
+	}
+	cfg, cmd, err = ParseSSHArgsStrict([]string{"ssh", "-p2222", "-i/key/id_ed25519", "-lops", "root@host", "whoami"})
+	if err != nil {
+		t.Fatalf("ParseSSHArgsStrict attached options error: %v", err)
+	}
+	if cfg.Port != "2222" || cfg.KeyPath != "/key/id_ed25519" || cfg.User != "root" || cfg.Host != "host" || cmd != "whoami" {
+		t.Fatalf("attached option parse = %+v cmd=%q", cfg, cmd)
+	}
+	if _, _, err := ParseSSHArgsStrict([]string{"ssh", "-J", "bastion", "root@host"}); err == nil || !strings.Contains(err.Error(), `unsupported ssh option "-J"`) {
+		t.Fatalf("unsupported option error = %v", err)
 	}
 }
 

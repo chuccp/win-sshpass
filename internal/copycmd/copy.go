@@ -81,8 +81,9 @@ func RunSCP(open OpenTransfer, args []string) error {
 	}
 
 	if isUpload {
+		multi := len(localFiles) > 1
 		for _, lf := range localFiles {
-			if err := conn.Upload(lf, remotePath); err != nil {
+			if err := uploadEntry(conn, lf, remotePath, multi, false); err != nil {
 				return err
 			}
 		}
@@ -90,7 +91,7 @@ func RunSCP(open OpenTransfer, args []string) error {
 	}
 
 	for _, lf := range localFiles {
-		if err := conn.Download(remotePath, lf); err != nil {
+		if err := downloadEntry(conn, remotePath, lf, false); err != nil {
 			return err
 		}
 	}
@@ -158,7 +159,8 @@ func RunRsync(open OpenTransfer, args []string) error {
 			return fmt.Errorf("rsync destination %q must be an existing directory when copying multiple files", rPath)
 		}
 		for _, lf := range localArgs {
-			if err := conn.Upload(lf, rPath); err != nil {
+			multi := len(localArgs) > 1
+			if err := uploadEntry(conn, lf, rPath, multi, !multi && hasTrailingSeparator(lf)); err != nil {
 				return err
 			}
 		}
@@ -171,7 +173,7 @@ func RunRsync(open OpenTransfer, args []string) error {
 		return err
 	}
 	for _, lf := range localArgs {
-		if err := conn.Download(rPath, lf); err != nil {
+		if err := downloadEntry(conn, rPath, lf, hasTrailingSeparator(remoteArg)); err != nil {
 			return err
 		}
 	}
@@ -191,6 +193,80 @@ func cleanRemotePath(p string) (string, error) {
 
 type remoteDirectoryStatter interface {
 	StatInfo(remotePath string) (os.FileInfo, error)
+}
+
+type directoryContentsTransfer interface {
+	UploadDirectoryContents(localDir, remoteDir string) error
+	DownloadDirectoryContents(remoteDir, localDir string) error
+}
+
+func hasTrailingSeparator(p string) bool {
+	return strings.HasSuffix(p, "/") || strings.HasSuffix(p, `\`)
+}
+
+// uploadEntry gives a directory source standard scp/rsync destination
+// semantics. When the destination does not exist and isn't written with a
+// trailing separator, the source directory itself becomes that destination;
+// when it is an existing directory, the source basename is appended.
+func uploadEntry(conn FileTransfer, localPath, remotePath string, multi, contents bool) error {
+	info, err := os.Stat(localPath)
+	if err != nil || !info.IsDir() || multi {
+		return conn.Upload(localPath, remotePath)
+	}
+	if contents {
+		if transfer, ok := conn.(directoryContentsTransfer); ok {
+			return transfer.UploadDirectoryContents(localPath, remotePath)
+		}
+		return conn.Upload(localPath, remotePath)
+	}
+	if strings.HasSuffix(remotePath, "/") {
+		return conn.Upload(localPath, remotePath)
+	}
+	statter, ok := conn.(remoteDirectoryStatter)
+	if !ok {
+		return conn.Upload(localPath, remotePath)
+	}
+	remoteInfo, err := statter.StatInfo(remotePath)
+	if err == nil && remoteInfo != nil {
+		if remoteInfo.IsDir() {
+			return conn.Upload(localPath, remotePath)
+		}
+		return fmt.Errorf("destination %q exists and is not a directory", remotePath)
+	}
+	if transfer, ok := conn.(directoryContentsTransfer); ok {
+		return transfer.UploadDirectoryContents(localPath, remotePath)
+	}
+	return conn.Upload(localPath, remotePath)
+}
+
+// downloadEntry applies the same rule to a remote directory source. Rsync
+// trailing-slash sources always copy their contents; other directory sources
+// append the remote basename only when the local destination already exists.
+func downloadEntry(conn FileTransfer, remotePath, localPath string, contents bool) error {
+	statter, ok := conn.(remoteDirectoryStatter)
+	if !ok {
+		return conn.Download(remotePath, localPath)
+	}
+	remoteInfo, err := statter.StatInfo(remotePath)
+	if err != nil || remoteInfo == nil || !remoteInfo.IsDir() {
+		return conn.Download(remotePath, localPath)
+	}
+	if contents {
+		if transfer, ok := conn.(directoryContentsTransfer); ok {
+			return transfer.DownloadDirectoryContents(remotePath, localPath)
+		}
+		return conn.Download(remotePath, localPath)
+	}
+	if info, err := os.Stat(localPath); err == nil && info.IsDir() {
+		return conn.Download(remotePath, localPath)
+	}
+	if hasTrailingSeparator(localPath) {
+		return conn.Download(remotePath, localPath)
+	}
+	if transfer, ok := conn.(directoryContentsTransfer); ok {
+		return transfer.DownloadDirectoryContents(remotePath, localPath)
+	}
+	return conn.Download(remotePath, localPath)
 }
 
 // destinationIsDirectory requires a real directory for multi-source uploads.

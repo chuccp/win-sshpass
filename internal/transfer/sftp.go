@@ -1,6 +1,8 @@
 package transfer
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -65,6 +67,20 @@ func (c *Client) Upload(localPath, remotePath string) error {
 // Download downloads a remote file or directory to the local path.
 func (c *Client) Download(remotePath, localPath string) error {
 	return downloadFile(c.sftpClient, remotePath, localPath, c.resetTimeout, c.progress, c.resume)
+}
+
+// UploadDirectoryContents copies the contents of localDir directly into
+// remoteDir. It is the copy-contents form used by scp/rsync destination
+// semantics (for example rsync's trailing-slash source).
+func (c *Client) UploadDirectoryContents(localDir, remoteDir string) error {
+	return uploadDirectoryInto(c.sftpClient, localDir, remoteDir, c.resetTimeout, c.progress, c.resume)
+}
+
+// DownloadDirectoryContents copies the contents of remoteDir directly into
+// localDir.
+func (c *Client) DownloadDirectoryContents(remoteDir, localDir string) error {
+	remoteRoot := strings.TrimRight(remoteDir, "/")
+	return downloadDirectoryInto(c.sftpClient, remoteRoot, localDir, c.resetTimeout, c.progress, c.resume)
 }
 
 // timeoutReader wraps an io.Reader and calls reset on each successful Read.
@@ -188,6 +204,7 @@ func uploadSingleFile(sftpClient *sftp.Client, localPath, remotePath string, res
 	// determine transfer mode: resume or fresh start
 	var offset int64
 	var remoteFile *sftp.File
+	atomicUpload := true
 
 	if resume {
 		if info, statErr := sftpClient.Stat(remotePath); statErr == nil {
@@ -199,15 +216,9 @@ func uploadSingleFile(sftpClient *sftp.Client, localPath, remotePath string, res
 				}
 				return nil
 			}
-			if remoteSize > fileSize {
-				// The destination is longer than the source. Appending cannot repair
-				// it, so restart this transfer and truncate the stale data.
-				remoteFile, err = sftpClient.Create(remotePath)
-				if err != nil {
-					return fmt.Errorf("failed to reset oversized remote file: %w", err)
-				}
-			} else {
+			if remoteSize < fileSize {
 				// partial file exists — seek local and append to remote
+				atomicUpload = false
 				offset = remoteSize
 				if _, seekErr := localFile.Seek(offset, io.SeekStart); seekErr != nil {
 					return fmt.Errorf("failed to seek local file for resume: %w", seekErr)
@@ -220,20 +231,28 @@ func uploadSingleFile(sftpClient *sftp.Client, localPath, remotePath string, res
 					return fmt.Errorf("failed to seek remote file for resume: %w", seekErr)
 				}
 			}
-		} else {
-			// remote file does not exist — create fresh
-			remoteFile, err = sftpClient.Create(remotePath)
-			if err != nil {
-				return fmt.Errorf("failed to create remote file: %w", err)
-			}
 		}
-	} else {
-		remoteFile, err = sftpClient.Create(remotePath)
+	}
+
+	tempPath := ""
+	if atomicUpload {
+		tempPath, err = newRemoteUploadTempPath(remotePath)
 		if err != nil {
-			return fmt.Errorf("failed to create remote file: %w", err)
+			return fmt.Errorf("failed to create temporary upload path: %w", err)
+		}
+		remoteFile, err = sftpClient.OpenFile(tempPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+		if err != nil {
+			return fmt.Errorf("failed to create remote temporary file: %w", err)
 		}
 	}
 	defer remoteFile.Close()
+	if tempPath != "" {
+		defer func() {
+			if tempPath != "" {
+				_ = sftpClient.Remove(tempPath)
+			}
+		}()
+	}
 
 	// build the write pipeline: progress counter -> timeout reset -> remote file
 	var w io.Writer = remoteFile
@@ -245,8 +264,35 @@ func uploadSingleFile(sftpClient *sftp.Client, localPath, remotePath string, res
 	if _, err := io.Copy(remoteWriter, localFile); err != nil {
 		return fmt.Errorf("failed to upload file: %w", err)
 	}
+	// Close before renaming so all buffered SFTP writes are flushed.
+	if err := remoteFile.Close(); err != nil {
+		return fmt.Errorf("failed to finalize upload: %w", err)
+	}
+	if tempPath != "" {
+		if err := replaceRemoteFile(sftpClient, tempPath, remotePath); err != nil {
+			return fmt.Errorf("failed to replace remote destination: %w", err)
+		}
+		tempPath = ""
+	}
 
 	return nil
+}
+
+func newRemoteUploadTempPath(remotePath string) (string, error) {
+	var data [12]byte
+	if _, err := rand.Read(data[:]); err != nil {
+		return "", err
+	}
+	return path.Join(path.Dir(remotePath), ".win-sshpass-upload-"+hex.EncodeToString(data[:])+".tmp"), nil
+}
+
+// replaceRemoteFile prefers OpenSSH's atomic POSIX rename extension and falls
+// back to the standard SFTP rename (which some servers implement atomically).
+func replaceRemoteFile(client *sftp.Client, oldPath, newPath string) error {
+	if err := client.PosixRename(oldPath, newPath); err == nil {
+		return nil
+	}
+	return client.Rename(oldPath, newPath)
 }
 
 // uploadDirectory uploads an entire directory
@@ -256,6 +302,10 @@ func uploadDirectory(sftpClient *sftp.Client, localPath, remotePath string, rese
 
 	// ensure remote directory exists
 	remoteDir := joinRemotePath(remotePath, localBase)
+	return uploadDirectoryInto(sftpClient, localPath, remoteDir, resetTimeout, progress, resume)
+}
+
+func uploadDirectoryInto(sftpClient *sftp.Client, localPath, remoteDir string, resetTimeout func(), progress ProgressFunc, resume bool) error {
 	if err := sftpClient.MkdirAll(remoteDir); err != nil {
 		return fmt.Errorf("failed to create remote directory: %w", err)
 	}
@@ -411,12 +461,16 @@ func downloadDirectory(sftpClient *sftp.Client, remotePath, localPath string, re
 	if remoteBase != "" {
 		localDir = joinLocalPath(localPath, remoteBase)
 	}
+	return downloadDirectoryInto(sftpClient, remoteRoot, localDir, resetTimeout, progress, resume)
+}
+
+func downloadDirectoryInto(sftpClient *sftp.Client, remoteRoot, localDir string, resetTimeout func(), progress ProgressFunc, resume bool) error {
 	if err := os.MkdirAll(localDir, 0755); err != nil {
 		return fmt.Errorf("failed to create local directory: %w", err)
 	}
 
 	// ensure remote path ends with / for relative path calculation
-	remotePath = remoteRoot + "/"
+	remotePath := remoteRoot + "/"
 
 	// walk remote directory
 	walker := sftpClient.Walk(remotePath)
