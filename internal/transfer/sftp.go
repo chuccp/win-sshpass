@@ -327,7 +327,7 @@ func uploadDirectoryInto(sftpClient *sftp.Client, localPath, remoteDir string, r
 	// uploadFile used os.Stat (which does). Resolve only the root so a link to
 	// a directory uploads the directory's contents under the requested name.
 	walkRoot := localPath
-	if resolved, err := filepath.EvalSymlinks(localPath); err == nil {
+	if resolved, err := resolveLocalRoot(localPath); err == nil {
 		walkRoot = resolved
 	}
 
@@ -359,6 +359,31 @@ func uploadDirectoryInto(sftpClient *sftp.Client, localPath, remoteDir string, r
 	})
 }
 
+// resolveLocalRoot follows symlinks and Windows junctions at the root only.
+// filepath.EvalSymlinks returns Windows junctions unchanged, so use
+// Lstat/Readlink directly (repeated for chained links).
+func resolveLocalRoot(localPath string) (string, error) {
+	current := localPath
+	for i := 0; i < 40; i++ {
+		info, err := os.Lstat(current)
+		if err != nil {
+			return "", err
+		}
+		if !isLocalReparse(info) {
+			return current, nil
+		}
+		target, err := os.Readlink(current)
+		if err != nil {
+			return "", err
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(current), target)
+		}
+		current = filepath.Clean(target)
+	}
+	return "", fmt.Errorf("too many symbolic links or junctions at %s", localPath)
+}
+
 // downloadFile downloads a file or directory from the remote server.
 // resetTimeout is called on each data transfer to keep the operation timeout alive.
 func downloadFile(sftpClient *sftp.Client, remotePath, localPath string, resetTimeout func(), progress ProgressFunc, resume bool) error {
@@ -384,10 +409,10 @@ func downloadSingleFile(sftpClient *sftp.Client, remotePath, localPath string, r
 		if err != nil {
 			return fmt.Errorf("unsafe remote path %q: %w", remotePath, err)
 		}
-		if err := ensureNoLocalReparse(root, localPath); err != nil {
+		if err := EnsureNoLocalReparse(root, localPath); err != nil {
 			return fmt.Errorf("unsafe local destination %q: %w", localPath, err)
 		}
-	} else if info, lstatErr := os.Lstat(localPath); lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
+	} else if info, lstatErr := os.Lstat(localPath); lstatErr == nil && isLocalReparse(info) {
 		return fmt.Errorf("unsafe local destination %q: symbolic links and junctions are not followed", localPath)
 	}
 
@@ -615,7 +640,7 @@ func downloadDirectoryInto(sftpClient *sftp.Client, remoteRoot, localDir string,
 		if err != nil {
 			return fmt.Errorf("unsafe remote path %q: %w", remoteFilePath, err)
 		}
-		if err := ensureNoLocalReparse(localDir, localFullPath); err != nil {
+		if err := EnsureNoLocalReparse(localDir, localFullPath); err != nil {
 			return fmt.Errorf("unsafe local destination %q: %w", localFullPath, err)
 		}
 
@@ -660,10 +685,10 @@ func safeLocalJoin(root, rel string) (string, error) {
 	return candidate, nil
 }
 
-// ensureNoLocalReparse rejects existing symlinks or Windows junction/reparse
+// EnsureNoLocalReparse rejects existing symlinks or Windows junction/reparse
 // points below root. A lexical containment check alone is insufficient because
 // os.MkdirAll/os.Create would follow such an entry outside the destination.
-func ensureNoLocalReparse(root, candidate string) error {
+func EnsureNoLocalReparse(root, candidate string) error {
 	absoluteRoot, err := filepath.Abs(root)
 	if err != nil {
 		return err
@@ -692,7 +717,7 @@ func ensureNoLocalReparse(root, candidate string) error {
 			}
 			return err
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
+		if isLocalReparse(info) {
 			return fmt.Errorf("path contains a symbolic link or junction: %s", current)
 		}
 	}

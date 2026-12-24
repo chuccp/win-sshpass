@@ -404,3 +404,18 @@ func TestSafeLocalJoinRejectsTraversal(t *testing.T) {
 		}
 	}
 }
+
+func TestEnsureNoLocalReparseRejectsSymlinkInPath(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skipf("cannot create symlink on this host: %v", err)
+	}
+	if err := EnsureNoLocalReparse(root, filepath.Join(link, "file.txt")); err == nil {
+		t.Fatal("ensureNoLocalReparse accepted a path through a symlink")
+	}
+	if err := EnsureNoLocalReparse(root, filepath.Join(root, "missing", "file.txt")); err != nil {
+		t.Fatalf("missing path should be allowed for creation: %v", err)
+	}
+}

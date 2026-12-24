@@ -196,3 +196,20 @@ func TestRsyncTrailingSlashSourceCopiesContents(t *testing.T) {
 		t.Fatalf("trailing-slash download mapping = %v", conn.contentDownloads)
 	}
 }
+
+func TestRsyncMultiSourceTrailingSlashStillCopiesContents(t *testing.T) {
+	first := t.TempDir()
+	second := t.TempDir()
+	conn := &copyTestConn{statInfo: copyTestInfo{name: "dest", dir: true}}
+	opens := 0
+	sources := []string{first + string(os.PathSeparator), second + string(os.PathSeparator)}
+	args := append([]string{"-a"}, sources...)
+	args = append(args, "host:/srv/dest/")
+	if err := RunRsync(testOpen(conn, &opens), args); err != nil {
+		t.Fatalf("RunRsync multi-source trailing slash error: %v", err)
+	}
+	want := []string{sources[0] + " -> /srv/dest/", sources[1] + " -> /srv/dest/"}
+	if len(conn.contentUploads) != 2 || conn.contentUploads[0] != want[0] || conn.contentUploads[1] != want[1] {
+		t.Fatalf("multi-source trailing-slash mapping = %v, want %v", conn.contentUploads, want)
+	}
+}

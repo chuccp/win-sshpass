@@ -13,6 +13,7 @@ import (
 	"time"
 
 	sshpass "github.com/chuccp/win-sshpass"
+	transferpkg "github.com/chuccp/win-sshpass/internal/transfer"
 )
 
 const (
@@ -249,6 +250,10 @@ func (a *webApp) startMCPTransfer(session *webSession, direction string, rawArgs
 		if localInfo, statErr := os.Stat(args.LocalPath); statErr == nil && localInfo.IsDir() {
 			job.localPath, err = safeMCPLocalJoin(args.LocalPath, path.Base(args.RemotePath))
 			if err != nil {
+				_ = handle.Close()
+				return mcpToolError("unsafe remote path: " + err.Error())
+			}
+			if err := transferpkg.EnsureNoLocalReparse(args.LocalPath, job.localPath); err != nil {
 				_ = handle.Close()
 				return mcpToolError("unsafe remote path: " + err.Error())
 			}
